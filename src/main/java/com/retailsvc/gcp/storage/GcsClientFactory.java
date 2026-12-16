@@ -21,7 +21,11 @@ public class GcsClientFactory {
   /** Emulator URL including scheme, e.g. {@code http://localhost:9023}. */
   public static final String EMULATOR_HOST = "STORAGE_EMULATOR_HOST";
 
-  /** Deadline in seconds for each request, including the response body. Defaults to 60. */
+  /**
+   * Deadline in seconds for each request, including the response body, except that {@link
+   * GcsClient#open} waits only for the response headers. A streamed upload has one deadline per
+   * chunk. Defaults to 60.
+   */
   public static final String REQUEST_TIMEOUT_SECONDS = "STORAGE_REQUEST_TIMEOUT_SECONDS";
 
   static final String GCS_ENDPOINT = "https://storage.googleapis.com";

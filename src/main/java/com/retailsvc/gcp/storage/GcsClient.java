@@ -65,6 +65,16 @@ public interface GcsClient extends AutoCloseable {
   Optional<byte[]> load(String bucket, String name);
 
   /**
+   * Opens a file for reading as it arrives. Reading to the end verifies the content against its
+   * stored crc32c; a stream closed before the end is not verified. Close the stream.
+   *
+   * @return the content, or empty if the file doesn't exist
+   * @throws ChecksumMismatchException from the read that reaches the end, if the content doesn't
+   *     match its stored crc32c
+   */
+  Optional<InputStream> open(String bucket, String name);
+
+  /**
    * Deletes a file.
    *
    * @return {@code false} if the file didn't exist

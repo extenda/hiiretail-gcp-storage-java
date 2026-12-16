@@ -156,15 +156,32 @@ final class GcsClientImpl implements GcsClient {
       return Optional.empty();
     }
     var content = ok(response).body();
+    verifyDownload(response, bucket, name, Checksum.crc32cBase64(content));
+    return Optional.of(content);
+  }
+
+  @Override
+  public Optional<InputStream> open(String bucket, String name) {
+    var uri = uri(STORAGE + ref(bucket, name), "alt", "media");
+    var response = send(request(uri).GET(), BodyHandlers.ofInputStream());
+    if (response.statusCode() == HTTP_NOT_FOUND) {
+      text(response.body());
+      return Optional.empty();
+    }
+    return Optional.of(
+        new VerifyingInputStream(
+            ok(response).body(), actual -> verifyDownload(response, bucket, name, actual)));
+  }
+
+  private static void verifyDownload(
+      HttpResponse<?> response, String bucket, String name, String actual) {
     var stored = storedCrc32c(response);
-    var actual = Checksum.crc32cBase64(content);
     if (!actual.equals(stored)) {
       throw new ChecksumMismatchException(
           "crc32c mismatch for gs://%s/%s: stored %s, downloaded %s"
               .formatted(bucket, name, stored, actual),
           response.statusCode());
     }
-    return Optional.of(content);
   }
 
   @Override
@@ -491,12 +508,23 @@ final class GcsClientImpl implements GcsClient {
     return ok(response);
   }
 
+  /** Reads and closes a small body, such as an error message. */
+  private static String text(InputStream body) {
+    try (body) {
+      return new String(body.readAllBytes(), UTF_8);
+    } catch (IOException e) {
+      return "unreadable body: " + e;
+    }
+  }
+
   private static <T> HttpResponse<T> ok(HttpResponse<T> response) {
     if (response.statusCode() >= HTTP_MULT_CHOICE) {
       var body =
-          response.body() instanceof byte[] bytes
-              ? new String(bytes, UTF_8)
-              : String.valueOf(response.body());
+          switch (response.body()) {
+            case byte[] bytes -> new String(bytes, UTF_8);
+            case InputStream in -> text(in);
+            case null, default -> String.valueOf(response.body());
+          };
       throw GcsClientException.ofStatus(
           response.statusCode(),
           "%s %s returned %d: %s"
