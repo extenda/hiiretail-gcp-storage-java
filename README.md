@@ -161,6 +161,139 @@ if (!retry.isEmpty()) {
 }
 ```
 
+### Streaming a JSON or XML document
+
+Serialisers write to an `OutputStream`, while `save` and `overwrite` read an `InputStream`. To
+upload a document while it is serialised, without holding it in memory, connect the two with a pipe:
+the serialiser writes to a `PipedOutputStream` on a second thread, and `save` reads the connected
+`PipedInputStream` on the calling thread.
+
+```java
+interface DocumentWriter {
+  void writeTo(OutputStream out) throws Exception;
+}
+
+static void saveStreamed(
+    GcsClient client, String bucket, String name, String contentType, DocumentWriter writer)
+    throws IOException {
+  try (var threads = Executors.newVirtualThreadPerTaskExecutor();
+      var pipe = new PipedInputStream(64 * 1024)) { // the default buffer is 1 KiB
+    var out = new PipedOutputStream(pipe);
+    Future<?> written = threads.submit(() -> {
+      try (out) { // closing ends the stream, also when the writer fails
+        writer.writeTo(out);
+      }
+      return null;
+    });
+    var content = new FilterInputStream(pipe) {
+      @Override
+      public int read() throws IOException {
+        int b = super.read();
+        return b < 0 ? endOfStream(written) : b;
+      }
+
+      @Override
+      public int read(byte[] b, int off, int len) throws IOException {
+        int n = super.read(b, off, len);
+        return n < 0 ? endOfStream(written) : n;
+      }
+    };
+    client.save(bucket, name, content, contentType);
+  }
+}
+
+private static int endOfStream(Future<?> written) throws IOException {
+  try {
+    written.get();
+    return -1;
+  } catch (ExecutionException e) {
+    throw new IOException("Writing the document failed", e.getCause());
+  } catch (InterruptedException e) {
+    Thread.currentThread().interrupt();
+    throw new InterruptedIOException("Interrupted waiting for the writer");
+  }
+}
+```
+
+A JSON document, written with the JDK only. With Jackson or Gson the body is
+`mapper.writeValue(json, orders)` or `gson.toJson(orders, json)`:
+
+```java
+static void writeJson(List<Order> orders, Writer json) throws IOException {
+  json.write('[');
+  var separator = "";
+  for (Order order : orders) {
+    json.write(separator);
+    json.write(order.toJson());
+    separator = ",";
+  }
+  json.write(']');
+}
+
+saveStreamed(client, bucket, "exports/orders.json", "application/json", out -> {
+  try (var json = new OutputStreamWriter(out, UTF_8)) {
+    writeJson(orders, json);
+  }
+});
+```
+
+An XML document, written with `javax.xml.stream`:
+
+```java
+saveStreamed(client, bucket, "exports/orders.xml", "application/xml", out -> {
+  XMLStreamWriter xml = XMLOutputFactory.newFactory().createXMLStreamWriter(out, "UTF-8");
+  xml.writeStartDocument("UTF-8", "1.0");
+  xml.writeStartElement("orders");
+  for (Order order : orders) {
+    xml.writeStartElement("order");
+    xml.writeAttribute("id", order.id());
+    xml.writeCharacters(order.total().toPlainString());
+    xml.writeEndElement();
+  }
+  xml.writeEndElement();
+  xml.writeEndDocument();
+  xml.close(); // flushes, but leaves out open; saveStreamed closes it
+});
+```
+
+* **Close the pipe:** `save` reads until the `PipedOutputStream` is closed, so a writer that never
+  closes it hangs the upload. `saveStreamed` closes it in `try (out)` on the writer thread.
+* **Writer failures:** a closed pipe looks like a complete document, so a writer that fails would
+  otherwise save a truncated file. At the end of the stream `saveStreamed` waits for the writer and
+  turns its failure into an `IOException`; `save` then throws a `GcsClientException` whose cause
+  wraps the writer's exception, and no file is created. `retryable()` is true for it as for any
+  read failure, so check the cause before you retry a serialiser bug.
+* **Upload failures:** when `save` throws, closing the `PipedInputStream` makes the writer's next
+  write fail, so the writer thread stops within a second.
+* **Threads:** the writer runs on a virtual thread. The pipe's buffer (`64 * 1024` above) lets it
+  run ahead of the upload, and the pipe holds no more than that.
+* **Retries:** a pipe can be read only once. A retry calls `saveStreamed` again, which runs the
+  serialiser again with a fresh pipe.
+
+The simplest option is to serialise to a temp file and stream the file. It costs disk space and a
+second pass over the document, but a retry just reopens the file, and the serialiser runs once.
+Prefer it when the serialiser is slow or expensive to run again, when you retry, or when the
+document has to be complete before you upload it. Prefer the pipe when the document is large and
+local disk is small or absent:
+
+```java
+Path file = Files.createTempFile("orders-", ".json");
+try {
+  try (var json = Files.newBufferedWriter(file)) {
+    writeJson(orders, json);
+  }
+  withRetry(() -> {
+    try (InputStream in = Files.newInputStream(file)) {
+      client.save(bucket, "exports/orders.json", in, "application/json");
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  });
+} finally {
+  Files.deleteIfExists(file);
+}
+```
+
 ## Local development environment
 
 * JDK 25+
