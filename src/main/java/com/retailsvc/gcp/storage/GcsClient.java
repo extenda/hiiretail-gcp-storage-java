@@ -27,8 +27,13 @@ public interface GcsClient extends AutoCloseable {
 
   /**
    * Creates a file from a stream of any length, sent in chunks through a resumable upload. Holds at
-   * most one chunk in memory. Does not close the stream. The stream is consumed even when the call
-   * fails, so a retry needs a fresh stream: the same one would upload only what is left of it.
+   * most one chunk in memory. Does not close the stream.
+   *
+   * <p>Once the upload has started, the stream is consumed even when the call fails, so a retry
+   * needs a fresh stream: the same one would upload only what is left of it. A failure before it
+   * starts (an existing file, a closed client, credentials) leaves the stream unread. Reading the
+   * stream has no deadline: a source that stalls blocks the call, and neither the request timeout
+   * nor {@link #close} can abort it.
    *
    * @param contentType the content type, or {@code null} for {@code application/octet-stream}
    * @throws AlreadyExistsException if the file exists, before any content is sent
@@ -40,8 +45,13 @@ public interface GcsClient extends AutoCloseable {
 
   /**
    * Creates or replaces a file from a stream of any length, as {@link #save(String, String,
-   * InputStream, String)} does. The stream is consumed even when the call fails, so a retry needs a
-   * fresh stream: the same one would upload only what is left of it.
+   * InputStream, String)} does.
+   *
+   * <p>Once the upload has started, the stream is consumed even when the call fails, so a retry
+   * needs a fresh stream: the same one would upload only what is left of it. A failure before it
+   * starts (an existing file, a closed client, credentials) leaves the stream unread. Reading the
+   * stream has no deadline: a source that stalls blocks the call, and neither the request timeout
+   * nor {@link #close} can abort it.
    *
    * @param contentType the content type, or {@code null} for {@code application/octet-stream}
    * @throws ChecksumMismatchException if the stored file doesn't match the stream's crc32c. If the
