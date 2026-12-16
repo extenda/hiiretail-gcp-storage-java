@@ -27,18 +27,21 @@ public interface GcsClient extends AutoCloseable {
 
   /**
    * Creates a file from a stream of any length, sent in chunks through a resumable upload. Holds at
-   * most one chunk in memory. Does not close the stream.
+   * most one chunk in memory. Does not close the stream. The stream is consumed even when the call
+   * fails, so a retry needs a fresh stream: the same one would upload only what is left of it.
    *
    * @param contentType the content type, or {@code null} for {@code application/octet-stream}
    * @throws AlreadyExistsException if the file exists, before any content is sent
-   * @throws ChecksumMismatchException if the stored file doesn't match the stream's crc32c; no file
-   *     is left at the name
+   * @throws ChecksumMismatchException if the stored file doesn't match the stream's crc32c. The
+   *     stored file is deleted, so no file is left at the name; if that delete fails, the message
+   *     says so, and a retry fails with {@link AlreadyExistsException}
    */
   void save(String bucket, String name, InputStream content, String contentType);
 
   /**
    * Creates or replaces a file from a stream of any length, as {@link #save(String, String,
-   * InputStream, String)} does.
+   * InputStream, String)} does. The stream is consumed even when the call fails, so a retry needs a
+   * fresh stream: the same one would upload only what is left of it.
    *
    * @param contentType the content type, or {@code null} for {@code application/octet-stream}
    * @throws ChecksumMismatchException if the stored file doesn't match the stream's crc32c. If the

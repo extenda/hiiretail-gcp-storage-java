@@ -308,16 +308,19 @@ final class GcsClientImpl implements GcsClient {
       return;
     }
     var mismatch =
-        new ChecksumMismatchException(
-            "crc32c mismatch for gs://%s/%s: sent %s, stored %s"
-                .formatted(bucket, name, sent, stored.crc32c()),
-            response.statusCode());
+        "crc32c mismatch for gs://%s/%s: sent %s, stored %s"
+            .formatted(bucket, name, sent, stored.crc32c());
     try {
       delete(uri(STORAGE + ref(bucket, name), IF_GENERATION_MATCH, stored.generation()));
     } catch (GcsClientException e) {
-      mismatch.addSuppressed(e);
+      var kept =
+          new ChecksumMismatchException(
+              mismatch + "; deleting the stored file failed: " + e.getMessage(),
+              response.statusCode());
+      kept.addSuppressed(e);
+      throw kept;
     }
-    throw mismatch;
+    throw new ChecksumMismatchException(mismatch, response.statusCode());
   }
 
   private HttpResponse<String> putChunks(
@@ -338,6 +341,9 @@ final class GcsClientImpl implements GcsClient {
     if (response.statusCode() == HTTP_BAD_REQUEST && namesHashMismatch(response.body())) {
       throw new ChecksumMismatchException(
           "gs://%s/%s rejected: %s".formatted(bucket, name, response.body()), HTTP_BAD_REQUEST);
+    }
+    if (response.statusCode() == RESUME_INCOMPLETE) {
+      throw incomplete(response, "all %d bytes".formatted(offset + length));
     }
     return created(response, bucket, name);
   }
@@ -378,14 +384,9 @@ final class GcsClientImpl implements GcsClient {
     if (response.statusCode() != RESUME_INCOMPLETE) {
       ok(response);
     }
-    var persisted = response.headers().firstValue("Range").orElse("none");
     var expected = "bytes=0-" + (offset + chunk.length - 1);
-    if (!persisted.equals(expected)) {
-      throw new GcsClientException(
-          "Upload session persisted %s, expected %s".formatted(persisted, expected),
-          response.statusCode(),
-          true,
-          null);
+    if (!persisted(response).equals(expected)) {
+      throw incomplete(response, expected);
     }
   }
 
