@@ -31,6 +31,8 @@ public interface GcsClient extends AutoCloseable {
    *
    * @param contentType the content type, or {@code null} for {@code application/octet-stream}
    * @throws AlreadyExistsException if the file exists, before any content is sent
+   * @throws ChecksumMismatchException if the stored file doesn't match the stream's crc32c; no file
+   *     is left at the name
    */
   void save(String bucket, String name, InputStream content, String contentType);
 
@@ -39,6 +41,8 @@ public interface GcsClient extends AutoCloseable {
    * InputStream, String)} does.
    *
    * @param contentType the content type, or {@code null} for {@code application/octet-stream}
+   * @throws ChecksumMismatchException if the stored file doesn't match the stream's crc32c. If the
+   *     server stored it anyway, it is deleted, and the previous version, already replaced, is gone
    */
   void overwrite(String bucket, String name, InputStream content, String contentType);
 

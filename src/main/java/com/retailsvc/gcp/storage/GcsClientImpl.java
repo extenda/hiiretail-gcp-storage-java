@@ -1,5 +1,6 @@
 package com.retailsvc.gcp.storage;
 
+import static java.net.HttpURLConnection.HTTP_BAD_REQUEST;
 import static java.net.HttpURLConnection.HTTP_MULT_CHOICE;
 import static java.net.HttpURLConnection.HTTP_NOT_FOUND;
 import static java.net.HttpURLConnection.HTTP_PRECON_FAILED;
@@ -21,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -33,6 +35,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.zip.CRC32C;
 
 /** {@link GcsClient} over the GCS JSON API. */
 final class GcsClientImpl implements GcsClient {
@@ -257,18 +260,77 @@ final class GcsClientImpl implements GcsClient {
     created(send(request, BodyHandlers.ofString()), bucket, name);
   }
 
-  /** Uploads through a resumable session, one chunk at a time. */
+  /**
+   * Uploads through a resumable session, one chunk at a time, and cancels the session on failure.
+   * GCS rejects a final chunk whose {@code x-goog-hash} doesn't match the whole file; a server that
+   * accepts it anyway, such as an emulator, gets the file deleted.
+   */
   private void upload(
       String bucket, String name, InputStream content, String contentType, boolean createOnly) {
     var session = openSession(bucket, name, contentType, createOnly);
+    var crc32c = new CRC32C();
+    HttpResponse<String> response;
+    try {
+      response = putChunks(session, content, crc32c, bucket, name);
+    } catch (RuntimeException e) {
+      cancel(session);
+      throw e;
+    }
+    verifyUpload(response, Checksum.base64(crc32c), bucket, name);
+  }
+
+  private void verifyUpload(
+      HttpResponse<String> response, String sent, String bucket, String name) {
+    var stored = GcsJson.storedObject(response.body());
+    if (stored.crc32c() == null || sent.equals(stored.crc32c())) {
+      return;
+    }
+    var mismatch =
+        new ChecksumMismatchException(
+            "crc32c mismatch for gs://%s/%s: sent %s, stored %s"
+                .formatted(bucket, name, sent, stored.crc32c()),
+            response.statusCode());
+    try {
+      delete(uri(STORAGE + ref(bucket, name), IF_GENERATION_MATCH, stored.generation()));
+    } catch (GcsClientException e) {
+      mismatch.addSuppressed(e);
+    }
+    throw mismatch;
+  }
+
+  private HttpResponse<String> putChunks(
+      URI session, InputStream content, CRC32C crc32c, String bucket, String name) {
     var buffer = new byte[chunkSize];
     long offset = 0;
     int length;
     while ((length = read(content, buffer)) == chunkSize) {
+      crc32c.update(buffer);
       putChunk(session, buffer, offset);
       offset += length;
     }
-    created(put(session, buffer, length, offset, offset + length), bucket, name);
+    crc32c.update(buffer, 0, length);
+    var request =
+        chunkRequest(session, buffer, length, offset, offset + length)
+            .header("x-goog-hash", CRC32C + Checksum.base64(crc32c));
+    var response = send(request, BodyHandlers.ofString());
+    if (response.statusCode() == HTTP_BAD_REQUEST && namesHashMismatch(response.body())) {
+      throw new ChecksumMismatchException(
+          "gs://%s/%s rejected: %s".formatted(bucket, name, response.body()), HTTP_BAD_REQUEST);
+    }
+    return created(response, bucket, name);
+  }
+
+  private static boolean namesHashMismatch(String body) {
+    var lower = body.toLowerCase(Locale.ROOT);
+    return lower.contains("crc32c") || lower.contains("md5");
+  }
+
+  private void cancel(URI session) {
+    try {
+      send(request(session).DELETE(), BodyHandlers.discarding());
+    } catch (GcsClientException _) {
+      // Best effort: an abandoned session expires on its own.
+    }
   }
 
   private URI openSession(String bucket, String name, String contentType, boolean createOnly) {
@@ -286,7 +348,8 @@ final class GcsClientImpl implements GcsClient {
 
   /** Sends a full chunk that doesn't end the upload, and checks GCS persisted all of it. */
   private void putChunk(URI session, byte[] chunk, long offset) {
-    var response = put(session, chunk, chunk.length, offset, null);
+    var response =
+        send(chunkRequest(session, chunk, chunk.length, offset, null), BodyHandlers.ofString());
     if (response.statusCode() != RESUME_INCOMPLETE) {
       ok(response);
     }
@@ -304,13 +367,12 @@ final class GcsClientImpl implements GcsClient {
   /**
    * @param total the size of the whole file when this chunk ends the upload, otherwise {@code null}
    */
-  private HttpResponse<String> put(URI session, byte[] chunk, int length, long offset, Long total) {
+  private HttpRequest.Builder chunkRequest(
+      URI session, byte[] chunk, int length, long offset, Long total) {
     var range = length == 0 ? "*" : offset + "-" + (offset + length - 1);
-    var request =
-        request(session)
-            .header("Content-Range", "bytes %s/%s".formatted(range, total == null ? "*" : total))
-            .PUT(BodyPublishers.ofByteArray(chunk, 0, length));
-    return send(request, BodyHandlers.ofString());
+    return request(session)
+        .header("Content-Range", "bytes %s/%s".formatted(range, total == null ? "*" : total))
+        .PUT(BodyPublishers.ofByteArray(chunk, 0, length));
   }
 
   private static int read(InputStream content, byte[] buffer) {

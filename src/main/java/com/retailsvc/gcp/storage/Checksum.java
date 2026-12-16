@@ -20,6 +20,10 @@ public final class Checksum {
 
     var crc32c = new CRC32C();
     crc32c.update(data);
+    return base64(crc32c);
+  }
+
+  static String base64(CRC32C crc32c) {
     var bigEndian = ByteBuffer.allocate(Integer.BYTES).putInt((int) crc32c.getValue());
     return Base64.getEncoder().encodeToString(bigEndian.array());
   }
