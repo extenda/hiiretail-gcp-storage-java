@@ -49,10 +49,14 @@ final class GcsClientImpl implements GcsClient {
   private static final String CRC32C = "crc32c=";
   private static final int RESUME_INCOMPLETE = 308;
 
+  /** The slowest upload rate a chunk's deadline allows for, on top of the request timeout. */
+  private static final int MIN_UPLOAD_BYTES_PER_SECOND = 128 * 1024;
+
   private final HttpClient http;
   private final Credentials credentials;
   private final String endpoint;
   private final Duration timeout;
+  private final Duration chunkTimeout;
   private final boolean atomicMove;
   private final Semaphore uploads;
   private final int chunkSize;
@@ -75,6 +79,7 @@ final class GcsClientImpl implements GcsClient {
     this.credentials = credentials;
     this.endpoint = endpoint;
     this.timeout = timeout;
+    this.chunkTimeout = timeout.plusSeconds(chunkSize / MIN_UPLOAD_BYTES_PER_SECOND);
     this.atomicMove = atomicMove;
     this.uploads = new Semaphore(maxConcurrency);
     this.chunkSize = chunkSize;
@@ -329,7 +334,7 @@ final class GcsClientImpl implements GcsClient {
     var request =
         chunkRequest(session, buffer, length, offset, offset + length)
             .header("x-goog-hash", CRC32C + Checksum.base64(crc32c));
-    var response = send(request, BodyHandlers.ofString());
+    var response = send(request, BodyHandlers.ofString(), chunkTimeout);
     if (response.statusCode() == HTTP_BAD_REQUEST && namesHashMismatch(response.body())) {
       throw new ChecksumMismatchException(
           "gs://%s/%s rejected: %s".formatted(bucket, name, response.body()), HTTP_BAD_REQUEST);
@@ -366,7 +371,10 @@ final class GcsClientImpl implements GcsClient {
   /** Sends a full chunk that doesn't end the upload, and checks GCS persisted all of it. */
   private void putChunk(URI session, byte[] chunk, long offset) {
     var response =
-        send(chunkRequest(session, chunk, chunk.length, offset, null), BodyHandlers.ofString());
+        send(
+            chunkRequest(session, chunk, chunk.length, offset, null),
+            BodyHandlers.ofString(),
+            chunkTimeout);
     if (response.statusCode() != RESUME_INCOMPLETE) {
       ok(response);
     }
@@ -483,16 +491,21 @@ final class GcsClientImpl implements GcsClient {
    * the response body.
    */
   private <T> HttpResponse<T> send(HttpRequest.Builder request, BodyHandler<T> handler) {
+    return send(request, handler, timeout);
+  }
+
+  private <T> HttpResponse<T> send(
+      HttpRequest.Builder request, BodyHandler<T> handler, Duration deadline) {
     var built = request.build();
     var call = "%s %s".formatted(built.method(), built.uri());
     var response = http.sendAsync(built, handler);
     try {
-      return response.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+      return response.get(deadline.toMillis(), TimeUnit.MILLISECONDS);
     } catch (ExecutionException e) {
       throw GcsClientException.noResponse(call + " failed", e.getCause());
     } catch (TimeoutException e) {
       response.cancel(true);
-      throw GcsClientException.noResponse(call + " timed out after " + timeout, e);
+      throw GcsClientException.noResponse(call + " timed out after " + deadline, e);
     } catch (InterruptedException e) {
       response.cancel(true);
       Thread.currentThread().interrupt();

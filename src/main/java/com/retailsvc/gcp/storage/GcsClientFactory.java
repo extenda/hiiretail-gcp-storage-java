@@ -23,8 +23,8 @@ public class GcsClientFactory {
 
   /**
    * Deadline in seconds for each request, including the response body, except that {@link
-   * GcsClient#open} waits only for the response headers. A streamed upload has one deadline per
-   * chunk. Defaults to 60.
+   * GcsClient#open} waits only for the response headers. Each chunk of a streamed upload gets one
+   * more second per 128 KiB of chunk size, allowing for about 1 Mbit/s. Defaults to 60.
    */
   public static final String REQUEST_TIMEOUT_SECONDS = "STORAGE_REQUEST_TIMEOUT_SECONDS";
 
