@@ -390,6 +390,19 @@ final class GcsClientImpl implements GcsClient {
     }
   }
 
+  private static String persisted(HttpResponse<?> response) {
+    return response.headers().firstValue("Range").orElse("none");
+  }
+
+  /** GCS stored less than it was sent: retrying with the whole file may help. */
+  private static GcsClientException incomplete(HttpResponse<?> response, String expected) {
+    return new GcsClientException(
+        "Upload session persisted %s, expected %s".formatted(persisted(response), expected),
+        response.statusCode(),
+        true,
+        null);
+  }
+
   /**
    * @param total the size of the whole file when this chunk ends the upload, otherwise {@code null}
    */
@@ -498,7 +511,7 @@ final class GcsClientImpl implements GcsClient {
   private <T> HttpResponse<T> send(
       HttpRequest.Builder request, BodyHandler<T> handler, Duration deadline) {
     var built = request.build();
-    var call = "%s %s".formatted(built.method(), built.uri());
+    var call = call(built);
     var response = http.sendAsync(built, handler);
     try {
       return response.get(deadline.toMillis(), TimeUnit.MILLISECONDS);
@@ -530,28 +543,36 @@ final class GcsClientImpl implements GcsClient {
     }
   }
 
-  /** Reads and closes a small body, such as an error message. */
-  private static String text(InputStream body) {
-    try (body) {
-      return new String(body.readAllBytes(), UTF_8);
-    } catch (IOException e) {
-      return "unreadable body: " + e;
-    }
+  /**
+   * The method and path of a request, without the query: a resumable session's {@code upload_id}
+   * grants access to the upload, so it stays out of messages and logs.
+   */
+  private static String call(HttpRequest request) {
+    return request.method() + " " + request.uri().getRawPath();
   }
 
   private static <T> HttpResponse<T> ok(HttpResponse<T> response) {
     if (response.statusCode() >= HTTP_MULT_CHOICE) {
-      var body =
-          switch (response.body()) {
-            case byte[] bytes -> new String(bytes, UTF_8);
-            case InputStream in -> text(in);
-            case null, default -> String.valueOf(response.body());
-          };
       throw GcsClientException.ofStatus(
           response.statusCode(),
-          "%s %s returned %d: %s"
-              .formatted(response.request().method(), response.uri(), response.statusCode(), body));
+          "%s returned %d%s"
+              .formatted(call(response.request()), response.statusCode(), detail(response.body())));
     }
     return response;
+  }
+
+  /**
+   * The body of a failed response, for its message. An unread stream is closed unread: reading it
+   * has no deadline, and the status says enough.
+   */
+  private static String detail(Object body) {
+    return switch (body) {
+      case byte[] bytes -> ": " + new String(bytes, UTF_8);
+      case InputStream in -> {
+        discard(in);
+        yield "";
+      }
+      case null, default -> ": " + body;
+    };
   }
 }
