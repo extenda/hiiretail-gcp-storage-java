@@ -23,9 +23,10 @@ ignored.
 * `STORAGE_REQUEST_TIMEOUT_SECONDS`
 
   Deadline for each request, including the response body. Defaults to `60`.
-  `GcsClientFactory.withRequestTimeout(Duration)` takes precedence. A streamed upload gets one
-  deadline per chunk, and `open` only until the response headers, so a large file has no overall
-  deadline.
+  `GcsClientFactory.withRequestTimeout(Duration)` takes precedence. Each chunk of a streamed
+  upload gets its own deadline, one second longer per 128 KiB of chunk size (about 1 Mbit/s;
+  188 s for the default 16 MiB chunk). `open` waits only until the response headers. So a large file
+  has no overall deadline.
 
 ### Docker compose example
 
