@@ -37,6 +37,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class GcsClientImplTest {
 
+  private static final int CHUNK_SIZE = 256 * 1024;
   private static final String IF_GENERATION_MATCH = "ifGenerationMatch";
   private static final String HASH = "x-goog-hash";
   private static final String HELLO_HASH = "crc32c=mnG7TA==,md5=XUFAKrxLKna5cZ2REBfFkg==";
@@ -63,7 +64,13 @@ class GcsClientImplTest {
   private GcsClient client(
       GoogleCredentials credentials, Duration timeout, boolean atomicMove, int maxConcurrency) {
     return new GcsClientImpl(
-        HttpClient.newHttpClient(), credentials, server.url(), timeout, atomicMove, maxConcurrency);
+        HttpClient.newHttpClient(),
+        credentials,
+        server.url(),
+        timeout,
+        atomicMove,
+        maxConcurrency,
+        CHUNK_SIZE);
   }
 
   private static Map<String, String> query(Recorded request) {

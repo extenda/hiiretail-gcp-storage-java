@@ -29,11 +29,14 @@ public class GcsClientFactory {
   private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
   private static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(60);
   private static final int DEFAULT_MAX_CONCURRENCY = 16;
+  private static final int CHUNK_UNIT = 256 * 1024;
+  private static final int DEFAULT_CHUNK_SIZE = 16 * 1024 * 1024;
   private static final ThreadFactory IO_THREADS =
       Thread.ofVirtual().name("gcs-client-", 0).factory();
 
   private Duration requestTimeout;
   private int maxConcurrency = DEFAULT_MAX_CONCURRENCY;
+  private int chunkSize = DEFAULT_CHUNK_SIZE;
 
   /** The most uploads {@link GcsClient#saveAll} runs at once. Defaults to 16. */
   public GcsClientFactory withMaxConcurrency(int maxConcurrency) {
@@ -41,6 +44,19 @@ public class GcsClientFactory {
       throw new IllegalArgumentException("maxConcurrency must be positive: " + maxConcurrency);
     }
     this.maxConcurrency = maxConcurrency;
+    return this;
+  }
+
+  /**
+   * The bytes a streamed upload sends per request, and holds in memory. A positive multiple of 256
+   * KiB; defaults to 16 MiB.
+   */
+  public GcsClientFactory withChunkSize(int chunkSize) {
+    if (chunkSize < 1 || chunkSize % CHUNK_UNIT != 0) {
+      throw new IllegalArgumentException(
+          "chunkSize must be a positive multiple of 256 KiB: " + chunkSize);
+    }
+    this.chunkSize = chunkSize;
     return this;
   }
 
@@ -73,7 +89,8 @@ public class GcsClientFactory {
         emulator.orElse(GCS_ENDPOINT),
         timeout,
         emulator.isEmpty(),
-        maxConcurrency);
+        maxConcurrency,
+        chunkSize);
   }
 
   static Optional<String> setting(String name) {

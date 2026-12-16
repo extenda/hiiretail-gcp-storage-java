@@ -7,6 +7,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.google.auth.Credentials;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -43,6 +44,7 @@ final class GcsClientImpl implements GcsClient {
   private static final int ABSENT = 0;
 
   private static final String CRC32C = "crc32c=";
+  private static final int RESUME_INCOMPLETE = 308;
 
   private final HttpClient http;
   private final Credentials credentials;
@@ -50,11 +52,13 @@ final class GcsClientImpl implements GcsClient {
   private final Duration timeout;
   private final boolean atomicMove;
   private final Semaphore uploads;
+  private final int chunkSize;
   private volatile boolean closed;
 
   /**
    * @param atomicMove whether the server supports the atomic {@code moveTo}; emulators don't
    * @param maxConcurrency the most uploads {@link #saveAll} runs at once, across calls
+   * @param chunkSize the bytes a streamed upload sends per request, a multiple of 256 KiB
    */
   GcsClientImpl(
       HttpClient http,
@@ -62,13 +66,15 @@ final class GcsClientImpl implements GcsClient {
       String endpoint,
       Duration timeout,
       boolean atomicMove,
-      int maxConcurrency) {
+      int maxConcurrency,
+      int chunkSize) {
     this.http = http;
     this.credentials = credentials;
     this.endpoint = endpoint;
     this.timeout = timeout;
     this.atomicMove = atomicMove;
     this.uploads = new Semaphore(maxConcurrency);
+    this.chunkSize = chunkSize;
   }
 
   @Override
@@ -78,6 +84,16 @@ final class GcsClientImpl implements GcsClient {
 
   @Override
   public void overwrite(String bucket, String name, byte[] content, String contentType) {
+    upload(bucket, name, content, contentType, false);
+  }
+
+  @Override
+  public void save(String bucket, String name, InputStream content, String contentType) {
+    upload(bucket, name, content, contentType, true);
+  }
+
+  @Override
+  public void overwrite(String bucket, String name, InputStream content, String contentType) {
     upload(bucket, name, content, contentType, false);
   }
 
@@ -232,20 +248,86 @@ final class GcsClientImpl implements GcsClient {
                 metadata,
                 Objects.requireNonNullElse(contentType, "application/octet-stream"));
     var tail = "\r\n--" + boundary + "--\r\n";
-    var uri =
-        uri(
-            "/upload" + STORAGE + "/b/" + encode(bucket) + "/o",
-            "uploadType",
-            "multipart",
-            IF_GENERATION_MATCH,
-            createOnly ? ABSENT : null);
     var request =
-        request(uri)
+        request(uploadUri(bucket, "multipart", createOnly))
             .header("Content-Type", "multipart/related; boundary=" + boundary)
             .POST(
                 BodyPublishers.ofByteArrays(
                     List.of(head.getBytes(UTF_8), content, tail.getBytes(UTF_8))));
     created(send(request, BodyHandlers.ofString()), bucket, name);
+  }
+
+  /** Uploads through a resumable session, one chunk at a time. */
+  private void upload(
+      String bucket, String name, InputStream content, String contentType, boolean createOnly) {
+    var session = openSession(bucket, name, contentType, createOnly);
+    var buffer = new byte[chunkSize];
+    long offset = 0;
+    int length;
+    while ((length = read(content, buffer)) == chunkSize) {
+      putChunk(session, buffer, offset);
+      offset += length;
+    }
+    created(put(session, buffer, length, offset, offset + length), bucket, name);
+  }
+
+  private URI openSession(String bucket, String name, String contentType, boolean createOnly) {
+    var request =
+        request(uploadUri(bucket, "resumable", createOnly))
+            .header("Content-Type", "application/json; charset=UTF-8")
+            .POST(BodyPublishers.ofString(GcsJson.uploadMetadata(name, contentType, null)));
+    var response = created(send(request, BodyHandlers.ofString()), bucket, name);
+    return response
+        .headers()
+        .firstValue("Location")
+        .map(URI::create)
+        .orElseThrow(() -> GcsClientException.noResponse("No upload session location", null));
+  }
+
+  /** Sends a full chunk that doesn't end the upload, and checks GCS persisted all of it. */
+  private void putChunk(URI session, byte[] chunk, long offset) {
+    var response = put(session, chunk, chunk.length, offset, null);
+    if (response.statusCode() != RESUME_INCOMPLETE) {
+      ok(response);
+    }
+    var persisted = response.headers().firstValue("Range").orElse("none");
+    var expected = "bytes=0-" + (offset + chunk.length - 1);
+    if (!persisted.equals(expected)) {
+      throw new GcsClientException(
+          "Upload session persisted %s, expected %s".formatted(persisted, expected),
+          response.statusCode(),
+          true,
+          null);
+    }
+  }
+
+  /**
+   * @param total the size of the whole file when this chunk ends the upload, otherwise {@code null}
+   */
+  private HttpResponse<String> put(URI session, byte[] chunk, int length, long offset, Long total) {
+    var range = length == 0 ? "*" : offset + "-" + (offset + length - 1);
+    var request =
+        request(session)
+            .header("Content-Range", "bytes %s/%s".formatted(range, total == null ? "*" : total))
+            .PUT(BodyPublishers.ofByteArray(chunk, 0, length));
+    return send(request, BodyHandlers.ofString());
+  }
+
+  private static int read(InputStream content, byte[] buffer) {
+    try {
+      return content.readNBytes(buffer, 0, buffer.length);
+    } catch (IOException e) {
+      throw GcsClientException.noResponse("Reading the content to upload failed", e);
+    }
+  }
+
+  private URI uploadUri(String bucket, String uploadType, boolean createOnly) {
+    return uri(
+        "/upload" + STORAGE + "/b/" + encode(bucket) + "/o",
+        "uploadType",
+        uploadType,
+        IF_GENERATION_MATCH,
+        createOnly ? ABSENT : null);
   }
 
   private static GcsClientException notFound(String bucket, String name) {

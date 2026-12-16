@@ -13,13 +13,16 @@ final class GcsJson {
 
   record Rewrite(boolean done, String rewriteToken) {}
 
+  /** Object metadata for an upload; {@code null} values are left out. */
   static String uploadMetadata(String name, String contentType, String crc32c) {
     var json = new JsonObject();
     json.addProperty("name", name);
     if (contentType != null) {
       json.addProperty("contentType", contentType);
     }
-    json.addProperty("crc32c", crc32c);
+    if (crc32c != null) {
+      json.addProperty("crc32c", crc32c);
+    }
     return json.toString();
   }
 

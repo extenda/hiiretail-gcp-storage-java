@@ -1,5 +1,6 @@
 package com.retailsvc.gcp.storage;
 
+import java.io.InputStream;
 import java.util.Map;
 import java.util.Optional;
 
@@ -23,6 +24,23 @@ public interface GcsClient extends AutoCloseable {
    * @param contentType the content type, or {@code null} for {@code application/octet-stream}
    */
   void overwrite(String bucket, String name, byte[] content, String contentType);
+
+  /**
+   * Creates a file from a stream of any length, sent in chunks through a resumable upload. Holds at
+   * most one chunk in memory. Does not close the stream.
+   *
+   * @param contentType the content type, or {@code null} for {@code application/octet-stream}
+   * @throws AlreadyExistsException if the file exists, before any content is sent
+   */
+  void save(String bucket, String name, InputStream content, String contentType);
+
+  /**
+   * Creates or replaces a file from a stream of any length, as {@link #save(String, String,
+   * InputStream, String)} does.
+   *
+   * @param contentType the content type, or {@code null} for {@code application/octet-stream}
+   */
+  void overwrite(String bucket, String name, InputStream content, String contentType);
 
   /**
    * {@link #save}s the files in parallel, without stopping at failures.
