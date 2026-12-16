@@ -2,6 +2,7 @@ package com.retailsvc.gcp.storage;
 
 import static com.retailsvc.gcp.storage.StubServer.delayed;
 import static com.retailsvc.gcp.storage.StubServer.respond;
+import static com.retailsvc.gcp.storage.StubServer.stallBody;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
@@ -21,6 +22,7 @@ import java.util.Map;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 class GcsClientImplStreamTest {
 
@@ -175,6 +177,31 @@ class GcsClientImplStreamTest {
   }
 
   @Test
+  void sessionErrorMessageLeavesOutUploadId() {
+    server.enqueue(session(), respond(503, "{}"), respond(499, ""));
+
+    var hello = stream(HELLO);
+
+    assertThatExceptionOfType(GcsClientException.class)
+        .isThrownBy(() -> client.save("b", "o", hello, null))
+        .withMessageStartingWith("PUT /session returned 503")
+        .withMessageNotContaining("upload_id");
+  }
+
+  @Test
+  void incompleteFinalChunkFailsRetryablyAndCancelsSession() {
+    server.enqueue(session(), respond(308, "", "Range", "bytes=0-2"), respond(499, ""));
+
+    var hello = stream(HELLO);
+
+    assertThatExceptionOfType(GcsClientException.class)
+        .isThrownBy(() -> client.save("b", "o", hello, null))
+        .satisfies(e -> assertThat(e.status()).isEqualTo(308))
+        .satisfies(e -> assertThat(e.retryable()).isTrue());
+    assertCancelled();
+  }
+
+  @Test
   void partlyPersistedChunkFailsRetryablyAndCancelsSession() {
     server.enqueue(session(), persisted(CHUNK / 2), respond(499, ""));
 
@@ -255,6 +282,18 @@ class GcsClientImplStreamTest {
   }
 
   @Test
+  void failedDeleteOfMismatchingFileIsReported() {
+    server.enqueue(session(), finalized("other".getBytes(UTF_8)), respond(503, "{}"));
+
+    var hello = stream(HELLO);
+
+    assertThatExceptionOfType(ChecksumMismatchException.class)
+        .isThrownBy(() -> client.save("b", "o", hello, null))
+        .withMessageContaining("deleting the stored file failed")
+        .satisfies(e -> assertThat(e.getSuppressed()).hasSize(1));
+  }
+
+  @Test
   void openStreamsVerifiedContent() throws IOException {
     server.enqueue(respond(200, "hello", "x-goog-hash", HELLO_HASH));
 
@@ -294,13 +333,33 @@ class GcsClientImplStreamTest {
   }
 
   @Test
-  void openFailureCarriesStatusAndBody() {
+  void openFailureCarriesStatus() {
     server.enqueue(respond(503, "busy"));
 
     assertThatExceptionOfType(GcsClientException.class)
         .isThrownBy(() -> client.open("b", "o"))
-        .withMessageEndingWith("returned 503: busy")
+        .withMessage("GET /storage/v1/b/b/o/o returned 503")
         .satisfies(e -> assertThat(e.retryable()).isTrue());
+  }
+
+  @Test
+  @Timeout(2)
+  void openFailureWithStalledBodyFailsWithoutReadingIt() {
+    server.enqueue(stallBody(503));
+
+    assertThatExceptionOfType(GcsClientException.class)
+        .isThrownBy(() -> client.open("b", "o"))
+        .satisfies(e -> assertThat(e.status()).isEqualTo(503));
+  }
+
+  @Test
+  @Timeout(5)
+  void closeAbortsUnreadOpenStreamAfterTheRequestTimeout() {
+    server.enqueue(stallBody());
+    var impatient = client(Duration.ofMillis(200));
+
+    assertThat(impatient.open("b", "o")).isPresent();
+    impatient.close();
   }
 
   @Test
