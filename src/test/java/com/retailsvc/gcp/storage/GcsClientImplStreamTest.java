@@ -1,5 +1,6 @@
 package com.retailsvc.gcp.storage;
 
+import static com.retailsvc.gcp.storage.StubServer.delayed;
 import static com.retailsvc.gcp.storage.StubServer.respond;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -140,16 +141,7 @@ class GcsClientImplStreamTest {
   @Test
   void chunkDeadlineAllowsForTheChunkSize() {
     var content = content(10);
-    Responder slow =
-        (request, exchange) -> {
-          try {
-            Thread.sleep(500);
-          } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-          }
-          finalized(content).respond(request, exchange);
-        };
-    server.enqueue(session(), slow);
+    server.enqueue(session(), delayed(Duration.ofMillis(500), finalized(content)));
 
     try (var impatient = client(Duration.ofMillis(200))) {
       impatient.save("b", "o", stream(content), null);

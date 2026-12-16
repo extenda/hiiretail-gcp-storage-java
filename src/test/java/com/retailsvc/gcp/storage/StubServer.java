@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.time.Duration;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -16,6 +17,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.locks.LockSupport;
 
 /** Local HTTP server that records requests and answers them with queued handlers, in order. */
 final class StubServer implements AutoCloseable {
@@ -78,6 +80,17 @@ final class StubServer implements AutoCloseable {
       exchange.sendResponseHeaders(status, bytes.length == 0 ? -1 : bytes.length);
       exchange.getResponseBody().write(bytes);
       exchange.close();
+    };
+  }
+
+  /** Responds after a delay, once the request is read. */
+  static Responder delayed(Duration delay, Responder responder) {
+    return (request, exchange) -> {
+      var until = System.nanoTime() + delay.toNanos();
+      while (System.nanoTime() < until) {
+        LockSupport.parkNanos(until - System.nanoTime());
+      }
+      responder.respond(request, exchange);
     };
   }
 
