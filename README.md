@@ -25,8 +25,8 @@ ignored.
   Deadline for each request, including the response body. Defaults to `60`.
   `GcsClientFactory.withRequestTimeout(Duration)` takes precedence. Each chunk of a streamed
   upload gets its own deadline, one second longer per 128 KiB of chunk size (about 1 Mbit/s;
-  188 s for the default 16 MiB chunk). `open` waits only until the response headers. So a large file
-  has no overall deadline.
+  188 s for the default 16 MiB chunk). `open` waits only until the response headers; reading the
+  stream then has no deadline and no idle limit. So a large file has no overall deadline.
 
 ### Docker compose example
 
@@ -94,10 +94,17 @@ try (GcsClient client = new GcsClientFactory()
 * **Streams:** `save` and `overwrite` with an `InputStream` upload through a GCS resumable upload
   session, one chunk at a time, and hold one chunk (`withChunkSize`, a multiple of 256 KiB, default
   16 MiB) in memory. They don't close the stream. The crc32c of the whole stream goes with the last
-  chunk; a mismatch throws `ChecksumMismatchException` and leaves no file. On any failure the
-  session is cancelled, and a retry needs a fresh stream. `open` returns the content as it arrives;
-  the read that reaches the end verifies the crc32c and throws `ChecksumMismatchException` on a
-  mismatch. A stream closed before the end is not verified. Close it to free the connection.
+  chunk; a mismatch throws `ChecksumMismatchException` and deletes the stored file (if that delete
+  fails, the message says so, and a retried `save` fails with `AlreadyExistsException`). On any
+  failure the session is cancelled. The stream is consumed even when the call fails, so a retry
+  needs a fresh stream; the same one would upload only what is left of it. `open` returns the
+  content as it arrives; the read that reaches the end verifies the crc32c and throws
+  `ChecksumMismatchException` on a mismatch. A stream closed before the end is not verified.
+* **Open streams:** reads have no deadline and no idle limit, so a read from a stalled server blocks
+  until the connection fails. Read the stream promptly and close it. Unread content fills the
+  HTTP/2 connection's flow-control window, which all calls of the client share, so a stream left
+  unread can stall other calls, other open streams included. `close()` on the client waits up to
+  the request timeout for calls in flight, then aborts them, including streams still open.
 * **Existing files:** `save`, `saveAll`, `move` and `moveAcrossBuckets` never replace a file; they
   fail with `AlreadyExistsException`. Use `overwrite` to replace one.
 * **Move:** `move` renames a file within a bucket atomically. `moveAcrossBuckets` copies the file to
@@ -198,7 +205,11 @@ static void saveStreamed(
         return n < 0 ? endOfStream(written) : n;
       }
     };
-    client.save(bucket, name, content, contentType);
+    try {
+      client.save(bucket, name, content, contentType);
+    } finally {
+      written.cancel(true); // no-op once the writer is done; interrupts it when save fails
+    }
   }
 }
 
@@ -263,8 +274,10 @@ saveStreamed(client, bucket, "exports/orders.xml", "application/xml", out -> {
   turns its failure into an `IOException`; `save` then throws a `GcsClientException` whose cause
   wraps the writer's exception, and no file is created. `retryable()` is true for it as for any
   read failure, so check the cause before you retry a serialiser bug.
-* **Upload failures:** when `save` throws, closing the `PipedInputStream` makes the writer's next
-  write fail, so the writer thread stops within a second.
+* **Upload failures:** when `save` throws, `saveStreamed` cancels the writer, which interrupts its
+  thread, and closes the `PipedInputStream`, so the writer's next write fails. Closing the executor
+  waits for the writer thread, so a writer that is busy elsewhere, such as in a slow query between
+  writes, and ignores the interrupt holds up `saveStreamed` until it writes again.
 * **Threads:** the writer runs on a virtual thread. The pipe's buffer (`64 * 1024` above) lets it
   run ahead of the upload, and the pipe holds no more than that.
 * **Retries:** a pipe can be read only once. A retry calls `saveStreamed` again, which runs the
