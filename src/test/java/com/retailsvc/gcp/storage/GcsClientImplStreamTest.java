@@ -28,20 +28,23 @@ class GcsClientImplStreamTest {
   private static final byte[] HELLO = "hello".getBytes(UTF_8);
 
   private final StubServer server = new StubServer();
-  private final GcsClient client =
-      new GcsClientImpl(
-          HttpClient.newHttpClient(),
-          GoogleCredentials.create(new AccessToken("t", null)),
-          server.url(),
-          Duration.ofSeconds(5),
-          true,
-          16,
-          CHUNK);
+  private final GcsClient client = client(Duration.ofSeconds(5));
 
   @AfterEach
   void tearDown() {
     client.close();
     server.close();
+  }
+
+  private GcsClient client(Duration timeout) {
+    return new GcsClientImpl(
+        HttpClient.newHttpClient(),
+        GoogleCredentials.create(new AccessToken("t", null)),
+        server.url(),
+        timeout,
+        true,
+        16,
+        CHUNK);
   }
 
   private Responder session() {
@@ -135,11 +138,33 @@ class GcsClientImplStreamTest {
   }
 
   @Test
+  void chunkDeadlineAllowsForTheChunkSize() {
+    var content = content(10);
+    Responder slow =
+        (request, exchange) -> {
+          try {
+            Thread.sleep(500);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+          finalized(content).respond(request, exchange);
+        };
+    server.enqueue(session(), slow);
+
+    try (var impatient = client(Duration.ofMillis(200))) {
+      impatient.save("b", "o", stream(content), null);
+    }
+    assertThat(server.requests()).hasSize(2);
+  }
+
+  @Test
   void saveOfExistingFileThrowsAlreadyExistsBeforeSendingContent() {
     server.enqueue(respond(412, "{}"));
 
+    var hello = stream(HELLO);
+
     assertThatExceptionOfType(AlreadyExistsException.class)
-        .isThrownBy(() -> client.save("b", "o", stream(HELLO), null));
+        .isThrownBy(() -> client.save("b", "o", hello, null));
     assertThat(server.requests()).hasSize(1);
   }
 
@@ -147,8 +172,10 @@ class GcsClientImplStreamTest {
   void failedChunkCancelsSession() {
     server.enqueue(session(), respond(503, "{}"), respond(499, ""));
 
+    var twoChunks = stream(content(CHUNK + 1));
+
     assertThatExceptionOfType(GcsClientException.class)
-        .isThrownBy(() -> client.save("b", "o", stream(content(CHUNK + 1)), null))
+        .isThrownBy(() -> client.save("b", "o", twoChunks, null))
         .satisfies(e -> assertThat(e.status()).isEqualTo(503))
         .satisfies(e -> assertThat(e.retryable()).isTrue());
     assertThat(server.requests()).hasSize(3);
@@ -159,8 +186,10 @@ class GcsClientImplStreamTest {
   void partlyPersistedChunkFailsRetryablyAndCancelsSession() {
     server.enqueue(session(), persisted(CHUNK / 2), respond(499, ""));
 
+    var twoChunks = stream(content(CHUNK + 1));
+
     assertThatExceptionOfType(GcsClientException.class)
-        .isThrownBy(() -> client.save("b", "o", stream(content(CHUNK + 1)), null))
+        .isThrownBy(() -> client.save("b", "o", twoChunks, null))
         .satisfies(e -> assertThat(e.retryable()).isTrue());
     assertCancelled();
   }
@@ -188,8 +217,10 @@ class GcsClientImplStreamTest {
   void finalChunkRejectedByGcsThrowsChecksumMismatch() {
     server.enqueue(session(), respond(400, "{\"error\":\"crc32c mismatch\"}"), respond(499, ""));
 
+    var hello = stream(HELLO);
+
     assertThatExceptionOfType(ChecksumMismatchException.class)
-        .isThrownBy(() -> client.save("b", "o", stream(HELLO), null))
+        .isThrownBy(() -> client.save("b", "o", hello, null))
         .satisfies(e -> assertThat(e.status()).isEqualTo(400));
     assertCancelled();
   }
@@ -198,8 +229,10 @@ class GcsClientImplStreamTest {
   void otherBadRequestOnFinalChunkIsNotAMismatch() {
     server.enqueue(session(), respond(400, "{\"error\":\"invalid range\"}"), respond(499, ""));
 
+    var hello = stream(HELLO);
+
     assertThatExceptionOfType(GcsClientException.class)
-        .isThrownBy(() -> client.save("b", "o", stream(HELLO), null))
+        .isThrownBy(() -> client.save("b", "o", hello, null))
         .isNotInstanceOf(ChecksumMismatchException.class)
         .satisfies(e -> assertThat(e.status()).isEqualTo(400))
         .satisfies(e -> assertThat(e.retryable()).isFalse());
@@ -219,8 +252,10 @@ class GcsClientImplStreamTest {
   void mismatchingFinalizedFileIsDeleted() {
     server.enqueue(session(), finalized("other".getBytes(UTF_8)), respond(204, ""));
 
+    var hello = stream(HELLO);
+
     assertThatExceptionOfType(ChecksumMismatchException.class)
-        .isThrownBy(() -> client.overwrite("b", "o", stream(HELLO), null));
+        .isThrownBy(() -> client.overwrite("b", "o", hello, null));
     var delete = server.requests().getLast();
     assertThat(delete.method()).isEqualTo("DELETE");
     assertThat(delete.uri().getRawPath()).isEqualTo("/storage/v1/b/b/o/o");
