@@ -26,7 +26,10 @@ ignored.
   `GcsClientFactory.withRequestTimeout(Duration)` takes precedence. Each chunk of a streamed
   upload gets its own deadline, one second longer per 128 KiB of chunk size (about 1 Mbit/s;
   188 s for the default 16 MiB chunk). `open` waits only until the response headers; reading the
-  stream then has no deadline and no idle limit. So a large file has no overall deadline.
+  stream then has no deadline and no idle limit. So a large file has no overall deadline. Reading
+  the `InputStream` given to `save` or `overwrite` has no deadline either: a source that stalls,
+  such as a stalled writer in the pipe example below, blocks the call, and neither the request
+  timeout nor `close()` can abort it.
 
 ### Docker compose example
 
@@ -96,10 +99,12 @@ try (GcsClient client = new GcsClientFactory()
   16 MiB) in memory. They don't close the stream. The crc32c of the whole stream goes with the last
   chunk; a mismatch throws `ChecksumMismatchException` and deletes the stored file (if that delete
   fails, the message says so, and a retried `save` fails with `AlreadyExistsException`). On any
-  failure the session is cancelled. The stream is consumed even when the call fails, so a retry
-  needs a fresh stream; the same one would upload only what is left of it. `open` returns the
-  content as it arrives; the read that reaches the end verifies the crc32c and throws
-  `ChecksumMismatchException` on a mismatch. A stream closed before the end is not verified.
+  failure the session is cancelled. Once the upload has started, the stream is consumed even when
+  the call fails, so a retry needs a fresh stream: the same one would upload only what is left of
+  it. A failure before it starts (an existing file, a closed client, credentials) leaves the stream
+  unread. `open` returns the content as it arrives; the read that reaches the end verifies the
+  crc32c and throws `ChecksumMismatchException` on a mismatch. A stream closed before the end is
+  not verified.
 * **Open streams:** reads have no deadline and no idle limit, so a read from a stalled server blocks
   until the connection fails. Read the stream promptly and close it. Unread content fills the
   HTTP/2 connection's flow-control window, which all calls of the client share, so a stream left
@@ -177,6 +182,7 @@ the serialiser writes to a `PipedOutputStream` on a second thread, and `save` re
 
 ```java
 interface DocumentWriter {
+  /** Writes the whole document; must throw if writing fails (no PrintWriter or PrintStream). */
   void writeTo(OutputStream out) throws Exception;
 }
 
@@ -272,8 +278,13 @@ saveStreamed(client, bucket, "exports/orders.xml", "application/xml", out -> {
 * **Writer failures:** a closed pipe looks like a complete document, so a writer that fails would
   otherwise save a truncated file. At the end of the stream `saveStreamed` waits for the writer and
   turns its failure into an `IOException`; `save` then throws a `GcsClientException` whose cause
-  wraps the writer's exception, and no file is created. `retryable()` is true for it as for any
-  read failure, so check the cause before you retry a serialiser bug.
+  wraps the writer's exception, and no file is created. That holds only if the writer throws when
+  writing fails: don't write through a `PrintWriter` or `PrintStream`, which swallow output errors,
+  or check `checkError()` and throw. Use an `OutputStreamWriter`, as the examples do. `retryable()`
+  is true for a writer failure as for any read failure, so check the cause before you retry a
+  serialiser bug.
+* **Stalled writers:** `save` waits for the pipe without a deadline, so a writer that stalls without
+  writing or closing the pipe blocks `save`; the request timeout and `close()` don't abort it.
 * **Upload failures:** when `save` throws, `saveStreamed` cancels the writer, which interrupts its
   thread, and closes the `PipedInputStream`, so the writer's next write fails. Closing the executor
   waits for the writer thread, so a writer that is busy elsewhere, such as in a slow query between
