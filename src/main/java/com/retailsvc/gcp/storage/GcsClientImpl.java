@@ -170,7 +170,7 @@ final class GcsClientImpl implements GcsClient {
     var uri = uri(STORAGE + ref(bucket, name), "alt", "media");
     var response = send(request(uri).GET(), BodyHandlers.ofInputStream());
     if (response.statusCode() == HTTP_NOT_FOUND) {
-      text(response.body());
+      discard(response.body());
       return Optional.empty();
     }
     return Optional.of(
@@ -519,6 +519,14 @@ final class GcsClientImpl implements GcsClient {
       throw new AlreadyExistsException("gs://%s/%s already exists".formatted(bucket, name));
     }
     return ok(response);
+  }
+
+  private static void discard(InputStream body) {
+    try {
+      body.close();
+    } catch (IOException _) {
+      // Nothing left to release.
+    }
   }
 
   /** Reads and closes a small body, such as an error message. */
