@@ -251,7 +251,15 @@ final class GcsClientImpl implements GcsClient {
   @Override
   public void close() {
     closed = true;
-    http.close();
+    http.shutdown();
+    try {
+      if (!http.awaitTermination(timeout)) {
+        http.shutdownNow();
+      }
+    } catch (InterruptedException _) {
+      http.shutdownNow();
+      Thread.currentThread().interrupt();
+    }
   }
 
   private void upload(

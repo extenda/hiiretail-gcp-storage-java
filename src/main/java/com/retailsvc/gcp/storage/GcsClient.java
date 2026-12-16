@@ -69,7 +69,13 @@ public interface GcsClient extends AutoCloseable {
 
   /**
    * Opens a file for reading as it arrives. Reading to the end verifies the content against its
-   * stored crc32c; a stream closed before the end is not verified. Close the stream.
+   * stored crc32c; a stream closed before the end is not verified.
+   *
+   * <p>The request deadline ends with the response headers: reads have no deadline and no idle
+   * limit, so a read from a stalled server blocks until the connection fails. Read the stream
+   * promptly and close it, before closing the client. Unread content fills the connection's HTTP/2
+   * flow-control window, which the client's other calls share, so an open stream left unread can
+   * stall them, other open streams included.
    *
    * @return the content, or empty if the file doesn't exist
    * @throws ChecksumMismatchException from the read that reaches the end, if the content doesn't
@@ -103,6 +109,10 @@ public interface GcsClient extends AutoCloseable {
    */
   void moveAcrossBuckets(String fromBucket, String from, String toBucket, String to);
 
+  /**
+   * Closes the client. Waits up to the request timeout for calls in flight, then aborts them,
+   * including streams from {@link #open} that are still open.
+   */
   @Override
   void close();
 }
