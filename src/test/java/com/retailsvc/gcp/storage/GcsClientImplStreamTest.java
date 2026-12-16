@@ -1,0 +1,295 @@
+package com.retailsvc.gcp.storage;
+
+import static com.retailsvc.gcp.storage.StubServer.respond;
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
+import static org.assertj.core.api.Assertions.entry;
+
+import com.google.auth.oauth2.AccessToken;
+import com.google.auth.oauth2.GoogleCredentials;
+import com.retailsvc.gcp.storage.StubServer.Recorded;
+import com.retailsvc.gcp.storage.StubServer.Responder;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.http.HttpClient;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.Map;
+import java.util.stream.Collectors;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+class GcsClientImplStreamTest {
+
+  private static final int CHUNK = 256 * 1024;
+  private static final String HELLO_HASH = "crc32c=mnG7TA==";
+  private static final byte[] HELLO = "hello".getBytes(UTF_8);
+
+  private final StubServer server = new StubServer();
+  private final GcsClient client =
+      new GcsClientImpl(
+          HttpClient.newHttpClient(),
+          GoogleCredentials.create(new AccessToken("t", null)),
+          server.url(),
+          Duration.ofSeconds(5),
+          true,
+          16,
+          CHUNK);
+
+  @AfterEach
+  void tearDown() {
+    client.close();
+    server.close();
+  }
+
+  private Responder session() {
+    return respond(200, "", "Location", server.url() + "/session?upload_id=1");
+  }
+
+  private static Responder persisted(long bytes) {
+    return respond(308, "", "Range", "bytes=0-" + (bytes - 1));
+  }
+
+  private static Responder finalized(byte[] content) {
+    return respond(
+        200, "{\"generation\":\"5\",\"crc32c\":\"%s\"}".formatted(Checksum.crc32cBase64(content)));
+  }
+
+  private static byte[] content(int size) {
+    var content = new byte[size];
+    Arrays.fill(content, (byte) 'x');
+    return content;
+  }
+
+  private static InputStream stream(byte[] content) {
+    return new ByteArrayInputStream(content);
+  }
+
+  private static Map<String, String> query(Recorded request) {
+    return Arrays.stream(request.uri().getRawQuery().split("&"))
+        .map(pair -> pair.split("=", 2))
+        .collect(Collectors.toMap(kv -> kv[0], kv -> kv[1]));
+  }
+
+  private Recorded request(int index) {
+    return server.requests().get(index);
+  }
+
+  private void assertChunk(int index, String range, int size) {
+    var chunk = request(index);
+    assertThat(chunk.method()).isEqualTo("PUT");
+    assertThat(chunk.uri().getRawPath()).isEqualTo("/session");
+    assertThat(chunk.headers().getFirst("Content-Range")).isEqualTo(range);
+    assertThat(chunk.body()).hasSize(size);
+  }
+
+  private void assertCancelled() {
+    assertThat(server.requests().getLast().method()).isEqualTo("DELETE");
+    assertThat(server.requests().getLast().uri().getRawPath()).isEqualTo("/session");
+  }
+
+  @Test
+  void saveSendsChunksThroughCreateOnlySessionWithShortLastChunk() {
+    var content = content(2 * CHUNK + 10);
+    server.enqueue(session(), persisted(CHUNK), persisted(2L * CHUNK), finalized(content));
+
+    client.save("b", "dir/o", stream(content), "text/plain");
+
+    var open = request(0);
+    assertThat(open.method()).isEqualTo("POST");
+    assertThat(open.uri().getRawPath()).isEqualTo("/upload/storage/v1/b/b/o");
+    assertThat(query(open))
+        .containsOnly(entry("uploadType", "resumable"), entry("ifGenerationMatch", "0"));
+    assertThat(new String(open.body(), UTF_8))
+        .isEqualTo("{\"name\":\"dir/o\",\"contentType\":\"text/plain\"}");
+    assertChunk(1, "bytes 0-262143/*", CHUNK);
+    assertChunk(2, "bytes 262144-524287/*", CHUNK);
+    assertChunk(3, "bytes 524288-524297/524298", 10);
+    assertThat(request(3).headers().getFirst("x-goog-hash"))
+        .isEqualTo("crc32c=" + Checksum.crc32cBase64(content));
+    assertThat(server.requests()).hasSize(4);
+  }
+
+  @Test
+  void contentOfExactlyOneChunkEndsWithEmptyFinalRequest() {
+    var content = content(CHUNK);
+    server.enqueue(session(), persisted(CHUNK), finalized(content));
+
+    client.overwrite("b", "o", stream(content), null);
+
+    assertThat(query(request(0))).containsOnly(entry("uploadType", "resumable"));
+    assertChunk(1, "bytes 0-262143/*", CHUNK);
+    assertChunk(2, "bytes */262144", 0);
+  }
+
+  @Test
+  void emptyStreamCreatesEmptyFile() {
+    server.enqueue(session(), finalized(new byte[0]));
+
+    client.save("b", "o", stream(new byte[0]), null);
+
+    assertChunk(1, "bytes */0", 0);
+    assertThat(request(1).headers().getFirst("x-goog-hash")).isEqualTo("crc32c=AAAAAA==");
+  }
+
+  @Test
+  void saveOfExistingFileThrowsAlreadyExistsBeforeSendingContent() {
+    server.enqueue(respond(412, "{}"));
+
+    assertThatExceptionOfType(AlreadyExistsException.class)
+        .isThrownBy(() -> client.save("b", "o", stream(HELLO), null));
+    assertThat(server.requests()).hasSize(1);
+  }
+
+  @Test
+  void failedChunkCancelsSession() {
+    server.enqueue(session(), respond(503, "{}"), respond(499, ""));
+
+    assertThatExceptionOfType(GcsClientException.class)
+        .isThrownBy(() -> client.save("b", "o", stream(content(CHUNK + 1)), null))
+        .satisfies(e -> assertThat(e.status()).isEqualTo(503))
+        .satisfies(e -> assertThat(e.retryable()).isTrue());
+    assertThat(server.requests()).hasSize(3);
+    assertCancelled();
+  }
+
+  @Test
+  void partlyPersistedChunkFailsRetryablyAndCancelsSession() {
+    server.enqueue(session(), persisted(CHUNK / 2), respond(499, ""));
+
+    assertThatExceptionOfType(GcsClientException.class)
+        .isThrownBy(() -> client.save("b", "o", stream(content(CHUNK + 1)), null))
+        .satisfies(e -> assertThat(e.retryable()).isTrue());
+    assertCancelled();
+  }
+
+  @Test
+  void unreadableStreamKeepsCauseAndCancelsSession() {
+    var failure = new IOException("disk gone");
+    var broken =
+        new InputStream() {
+          @Override
+          public int read() throws IOException {
+            throw failure;
+          }
+        };
+    server.enqueue(session(), respond(499, ""));
+
+    assertThatExceptionOfType(GcsClientException.class)
+        .isThrownBy(() -> client.save("b", "o", broken, null))
+        .withCause(failure);
+    assertThat(server.requests()).hasSize(2);
+    assertCancelled();
+  }
+
+  @Test
+  void finalChunkRejectedByGcsThrowsChecksumMismatch() {
+    server.enqueue(session(), respond(400, "{\"error\":\"crc32c mismatch\"}"), respond(499, ""));
+
+    assertThatExceptionOfType(ChecksumMismatchException.class)
+        .isThrownBy(() -> client.save("b", "o", stream(HELLO), null))
+        .satisfies(e -> assertThat(e.status()).isEqualTo(400));
+    assertCancelled();
+  }
+
+  @Test
+  void otherBadRequestOnFinalChunkIsNotAMismatch() {
+    server.enqueue(session(), respond(400, "{\"error\":\"invalid range\"}"), respond(499, ""));
+
+    assertThatExceptionOfType(GcsClientException.class)
+        .isThrownBy(() -> client.save("b", "o", stream(HELLO), null))
+        .isNotInstanceOf(ChecksumMismatchException.class)
+        .satisfies(e -> assertThat(e.status()).isEqualTo(400))
+        .satisfies(e -> assertThat(e.retryable()).isFalse());
+    assertCancelled();
+  }
+
+  @Test
+  void finalizedFileWithoutCrc32cIsKept() {
+    server.enqueue(session(), respond(200, "{\"generation\":\"5\"}"));
+
+    client.save("b", "o", stream(HELLO), null);
+
+    assertThat(server.requests()).hasSize(2);
+  }
+
+  @Test
+  void mismatchingFinalizedFileIsDeleted() {
+    server.enqueue(session(), finalized("other".getBytes(UTF_8)), respond(204, ""));
+
+    assertThatExceptionOfType(ChecksumMismatchException.class)
+        .isThrownBy(() -> client.overwrite("b", "o", stream(HELLO), null));
+    var delete = server.requests().getLast();
+    assertThat(delete.method()).isEqualTo("DELETE");
+    assertThat(delete.uri().getRawPath()).isEqualTo("/storage/v1/b/b/o/o");
+    assertThat(query(delete)).containsOnly(entry("ifGenerationMatch", "5"));
+  }
+
+  @Test
+  void openStreamsVerifiedContent() throws IOException {
+    server.enqueue(respond(200, "hello", "x-goog-hash", HELLO_HASH));
+
+    try (var content = client.open("b", "dir/o").orElseThrow()) {
+      assertThat(content.readAllBytes()).isEqualTo(HELLO);
+    }
+    assertThat(request(0).uri().getRawPath()).isEqualTo("/storage/v1/b/b/o/dir%2Fo");
+    assertThat(query(request(0))).containsOnly(entry("alt", "media"));
+  }
+
+  @Test
+  void openRejectsMismatchingContentAtTheEnd() throws IOException {
+    server.enqueue(respond(200, "hello", "x-goog-hash", "crc32c=AAAAAA=="));
+
+    try (var content = client.open("b", "o").orElseThrow()) {
+      assertThat(content.readNBytes(5)).isEqualTo(HELLO);
+      assertThatExceptionOfType(ChecksumMismatchException.class)
+          .isThrownBy(content::read)
+          .satisfies(e -> assertThat(e.status()).isEqualTo(200));
+    }
+  }
+
+  @Test
+  void openClosedBeforeTheEndIsNotVerified() throws IOException {
+    server.enqueue(respond(200, "hello", "x-goog-hash", "crc32c=AAAAAA=="));
+
+    try (var content = client.open("b", "o").orElseThrow()) {
+      assertThat(content.read()).isEqualTo('h');
+    }
+  }
+
+  @Test
+  void openOfMissingFileIsEmpty() {
+    server.enqueue(respond(404, "{}"));
+
+    assertThat(client.open("b", "o")).isEmpty();
+  }
+
+  @Test
+  void openFailureCarriesStatusAndBody() {
+    server.enqueue(respond(503, "busy"));
+
+    assertThatExceptionOfType(GcsClientException.class)
+        .isThrownBy(() -> client.open("b", "o"))
+        .withMessageEndingWith("returned 503: busy")
+        .satisfies(e -> assertThat(e.retryable()).isTrue());
+  }
+
+  @Test
+  void closedClientRejectsStreamCalls() {
+    client.close();
+    var content = stream(HELLO);
+
+    assertThatExceptionOfType(GcsClientException.class)
+        .isThrownBy(() -> client.save("b", "o", content, null))
+        .withMessage("Client is closed");
+    assertThatExceptionOfType(GcsClientException.class)
+        .isThrownBy(() -> client.overwrite("b", "o", content, null))
+        .withMessage("Client is closed");
+    assertThatExceptionOfType(GcsClientException.class)
+        .isThrownBy(() -> client.open("b", "o"))
+        .withMessage("Client is closed");
+    assertThat(server.requests()).isEmpty();
+  }
+}

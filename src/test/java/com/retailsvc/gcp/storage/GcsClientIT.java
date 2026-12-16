@@ -3,12 +3,15 @@ package com.retailsvc.gcp.storage;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpRequest.BodyPublishers;
 import java.net.http.HttpResponse.BodyHandlers;
 import java.util.Map;
+import java.util.Random;
 import java.util.UUID;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -27,6 +30,7 @@ class GcsClientIT {
   private static final String BUCKET = "test-bucket";
   private static final String OTHER_BUCKET = "other-bucket";
   private static final int PORT = 9023;
+  private static final int CHUNK = 256 * 1024;
 
   @Container
   static final GenericContainer<?> EMULATOR =
@@ -58,7 +62,7 @@ class GcsClientIT {
 
   @BeforeEach
   void setUp() {
-    client = new GcsClientFactory().create();
+    client = new GcsClientFactory().withChunkSize(CHUNK).create();
   }
 
   @AfterEach
@@ -88,6 +92,24 @@ class GcsClientIT {
     client.overwrite(BUCKET, name, "new".getBytes(UTF_8), null);
 
     assertThat(client.load(BUCKET, name)).contains("new".getBytes(UTF_8));
+  }
+
+  @Test
+  void streamLargerThanOneChunkRoundTrips() throws IOException {
+    var name = uniqueName("stream");
+    var content = new byte[2 * CHUNK + 1];
+    new Random().nextBytes(content);
+
+    client.save(BUCKET, name, new ByteArrayInputStream(content), "application/octet-stream");
+
+    try (var stored = client.open(BUCKET, name).orElseThrow()) {
+      assertThat(stored.readAllBytes()).isEqualTo(content);
+    }
+  }
+
+  @Test
+  void openOfMissingFileIsEmpty() {
+    assertThat(client.open(BUCKET, uniqueName("missing"))).isEmpty();
   }
 
   @Test

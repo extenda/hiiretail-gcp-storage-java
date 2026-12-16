@@ -72,6 +72,14 @@ class GcsClientFactoryTest {
     assertThatIllegalArgumentException().isThrownBy(() -> factory.withMaxConcurrency(0));
   }
 
+  @ParameterizedTest
+  @ValueSource(ints = {0, -262144, 1000, 262145})
+  void rejectsChunkSizeThatIsNotAPositiveMultipleOf256KiB(int chunkSize) {
+    var factory = new GcsClientFactory();
+
+    assertThatIllegalArgumentException().isThrownBy(() -> factory.withChunkSize(chunkSize));
+  }
+
   @Test
   void ignoresBlankSetting() {
     System.setProperty(GcsClientFactory.EMULATOR_HOST, " ");
