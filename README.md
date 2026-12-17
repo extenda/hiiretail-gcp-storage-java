@@ -25,8 +25,9 @@ ignored.
   Deadline for each request, including the response body. Defaults to `60`.
   `GcsClientFactory.withRequestTimeout(Duration)` takes precedence. Each chunk of a streamed
   upload gets its own deadline, one second longer per 128 KiB of chunk size (about 1 Mbit/s;
-  188 s for the default 16 MiB chunk). `open` waits only until the response headers; reading the
-  stream then has no deadline and no idle limit. So a large file has no overall deadline. Reading
+  188 s for the default 16 MiB chunk). For `open` it covers the response headers and then each
+  read on its own, as an idle limit: a read that gets no data in time closes the stream and throws
+  a retryable `GcsClientException`. So a large file has no overall deadline. Reading
   the `InputStream` given to `save` or `overwrite` has no deadline either: a source that stalls,
   such as a stalled writer in the pipe example below, blocks the call, and neither the request
   timeout nor `close()` can abort it.
@@ -97,16 +98,22 @@ try (GcsClient client = new GcsClientFactory()
 * **Streams:** `save` and `overwrite` with an `InputStream` upload through a GCS resumable upload
   session, one chunk at a time, and hold one chunk (`withChunkSize`, a multiple of 256 KiB, default
   16 MiB) in memory. They don't close the stream. The crc32c of the whole stream goes with the last
-  chunk; a mismatch throws `ChecksumMismatchException` and deletes the stored file (if that delete
-  fails, the message says so, and a retried `save` fails with `AlreadyExistsException`). On any
-  failure the session is cancelled. Once the upload has started, the stream is consumed even when
-  the call fails, so a retry needs a fresh stream: the same one would upload only what is left of
-  it. A failure before it starts (an existing file, a closed client, credentials) leaves the stream
-  unread. `open` returns the content as it arrives; the read that reaches the end verifies the
-  crc32c and throws `ChecksumMismatchException` on a mismatch. A stream closed before the end is
-  not verified.
-* **Open streams:** reads have no deadline and no idle limit, so a read from a stalled server blocks
-  until the connection fails. Read the stream promptly and close it. Unread content fills the
+  chunk; a mismatch throws `ChecksumMismatchException` and deletes the stored file. If that delete
+  fails, the message says so, the wrong file may remain and needs deleting by hand, and the
+  exception is not `retryable()`. When sending fails, the client cancels the session, best effort;
+  an abandoned session expires on its own. Once the upload has started, the stream is consumed
+  even when the call fails, so a retry needs a fresh stream: the same one would upload only what is
+  left of it. A failure before it starts (a file that exists when it starts, a closed client,
+  credentials) leaves the stream unread. `save` usually reports an existing file that way, but a
+  file created concurrently is reported by the last chunk, after the stream is consumed. `open`
+  returns the content as it arrives; the read that reaches the end verifies the crc32c and throws
+  `ChecksumMismatchException` on a mismatch. A stream closed before the end is not verified.
+* **Mocks:** the `InputStream` overloads make a bare `null`, Mockito `any()` or `eq(null)` for the
+  content ambiguous between `save(..., byte[], ...)` and `save(..., InputStream, ...)` (and the
+  same for `overwrite`). Use a typed matcher such as `any(byte[].class)`.
+* **Open streams:** each read gets the request timeout as an idle limit, so a read from a stalled
+  server fails with a retryable `GcsClientException` and closes the stream; the stream as a whole
+  has no deadline. Read the stream promptly and close it. Unread content fills the
   HTTP/2 connection's flow-control window, which all calls of the client share, so a stream left
   unread can stall other calls, other open streams included. `close()` on the client waits up to
   the request timeout for calls in flight, then aborts them, including streams still open.
@@ -128,7 +135,8 @@ try (GcsClient client = new GcsClientFactory()
 ### Retrying after an error
 
 The client never retries on its own. `retryable()` is true for timeouts, I/O errors, 408, 429 and
-5xx responses, and for `ChecksumMismatchException`. Credential failures follow google-auth's own
+5xx responses, and for `ChecksumMismatchException`, except when a streamed upload stored a
+mismatching file that could not be deleted. Credential failures follow google-auth's own
 verdict, so a revoked key is not retryable. Retry only retryable errors, with a backoff:
 
 ```java
@@ -150,7 +158,8 @@ static void withRetry(Runnable call) throws InterruptedException {
 ```
 
 A retried `save` fails with `AlreadyExistsException` if an earlier attempt succeeded but its
-response was lost. If the file can only be your own, treat that as done:
+response was lost. If the file can only be your own, treat that as done. A mismatching file that
+could not be deleted is not retried, so it never shows up here as saved:
 
 ```java
 try {
