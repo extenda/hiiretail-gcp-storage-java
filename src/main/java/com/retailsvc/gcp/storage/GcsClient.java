@@ -90,9 +90,12 @@ public interface GcsClient extends AutoCloseable {
    * whole stream has no deadline. Read the stream promptly and close it, before closing the client.
    * Each open stream has its own HTTP/1.1 connection, so a stream read slowly or not at all stalls
    * no other call and no other stream; a stream read to the end returns its connection for reuse,
-   * one closed early drops it.
+   * one closed early drops it. Every read checks the idle limit, so wrap the stream in a {@code
+   * BufferedInputStream} to read it a byte at a time.
    *
    * @return the content, or empty if the file doesn't exist
+   * @throws GcsClientException if the server answers with an error status. The message carries the
+   *     start of the server's reason: at most 8 KiB of it that arrives within the request timeout
    * @throws ChecksumMismatchException from the read that reaches the end, if the content doesn't
    *     match its stored crc32c
    */

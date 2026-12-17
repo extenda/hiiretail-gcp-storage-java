@@ -77,28 +77,35 @@ public class GcsClientFactory {
             .or(() -> setting(REQUEST_TIMEOUT_SECONDS).map(GcsClientFactory::timeoutSetting))
             .orElse(DEFAULT_REQUEST_TIMEOUT);
     var emulator = setting(EMULATOR_HOST);
-    // The JDK's default executor is a cached pool of platform threads; run the I/O on virtual ones.
-    var http =
-        HttpClient.newBuilder()
-            .connectTimeout(CONNECT_TIMEOUT)
-            .executor(task -> IO_THREADS.newThread(task).start());
-    // Plain-HTTP emulators don't speak HTTP/2; skip the h2c upgrade attempt.
-    emulator.ifPresent(host -> http.version(HttpClient.Version.HTTP_1_1));
     Credentials credentials =
         emulator.isPresent()
             ? GoogleCredentials.create(new AccessToken("emulator", null))
             : applicationDefault();
-    var client = http.build();
-    // open() streams get their own HTTP/1.1 connections; see GcsClientImpl#downloads.
-    var downloads = http.version(HttpClient.Version.HTTP_1_1).build();
     return new GcsClientImpl(
-        new GcsClientImpl.HttpClients(client, downloads),
+        httpClients(emulator.isPresent()),
         credentials,
         emulator.orElse(GCS_ENDPOINT),
         timeout,
         emulator.isEmpty(),
         maxConcurrency,
         chunkSize);
+  }
+
+  static GcsClientImpl.HttpClients httpClients(boolean emulator) {
+    // The JDK's default executor is a cached pool of platform threads; run the I/O on virtual ones.
+    var http =
+        HttpClient.newBuilder()
+            .connectTimeout(CONNECT_TIMEOUT)
+            .executor(task -> IO_THREADS.newThread(task).start());
+    if (emulator) {
+      // Plain-HTTP emulators don't speak HTTP/2; skip the h2c upgrade attempt.
+      http.version(HttpClient.Version.HTTP_1_1);
+    }
+    var client = http.build();
+    // open() streams get their own HTTP/1.1 connections; see GcsClientImpl#downloads. `client` is
+    // already built and unaffected: only `downloads` is HTTP/1.1.
+    var downloads = http.version(HttpClient.Version.HTTP_1_1).build();
+    return new GcsClientImpl.HttpClients(client, downloads);
   }
 
   static Optional<String> setting(String name) {

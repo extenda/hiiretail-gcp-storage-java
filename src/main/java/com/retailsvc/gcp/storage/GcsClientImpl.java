@@ -52,6 +52,9 @@ final class GcsClientImpl implements GcsClient {
   /** The slowest upload rate a chunk's deadline allows for, on top of the request timeout. */
   private static final int MIN_UPLOAD_BYTES_PER_SECOND = 128 * 1024;
 
+  /** The most of a failed stream's body that goes in the error message. */
+  private static final int MAX_REASON_BYTES = 8 * 1024;
+
   /**
    * @param downloads the client for {@link #open}, on HTTP/1.1
    */
@@ -183,7 +186,10 @@ final class GcsClientImpl implements GcsClient {
       discard(response.body());
       return Optional.empty();
     }
-    var body = new IdleLimitedInputStream(ok(response).body(), timeout, call(response.request()));
+    if (response.statusCode() >= HTTP_MULT_CHOICE) {
+      throw failure(response, reason(response.body(), call(response.request())));
+    }
+    var body = new IdleLimitedInputStream(response.body(), timeout, call(response.request()));
     return Optional.of(
         new VerifyingInputStream(body, actual -> verifyDownload(response, bucket, name, actual)));
   }
@@ -626,26 +632,48 @@ final class GcsClientImpl implements GcsClient {
 
   private static <T> HttpResponse<T> ok(HttpResponse<T> response) {
     if (response.statusCode() >= HTTP_MULT_CHOICE) {
-      throw GcsClientException.ofStatus(
-          response.statusCode(),
-          "%s returned %d%s"
-              .formatted(call(response.request()), response.statusCode(), detail(response.body())));
+      throw failure(response, detail(response.body()));
     }
     return response;
   }
 
-  /**
-   * The body of a failed response, for its message. An unread stream is closed unread: reading it
-   * has no deadline, and the status says enough.
-   */
+  /** The body of a failed response, for its message. */
   private static String detail(Object body) {
     return switch (body) {
       case byte[] bytes -> ": " + new String(bytes, UTF_8);
-      case InputStream in -> {
-        discard(in);
-        yield "";
-      }
       case null, default -> ": " + body;
     };
+  }
+
+  /**
+   * @param detail what the message tells after the status: the body, or nothing
+   */
+  private static GcsClientException failure(HttpResponse<?> response, String detail) {
+    return GcsClientException.ofStatus(
+        response.statusCode(),
+        "%s returned %d%s".formatted(call(response.request()), response.statusCode(), detail));
+  }
+
+  /**
+   * The start of a failed stream's body, for its message: at most {@value #MAX_REASON_BYTES} bytes
+   * that arrive within the request timeout, as a stalled body must not hold the failure back. Each
+   * read gets an idle limit of the time left. Closes the stream.
+   */
+  private String reason(InputStream body, String call) {
+    var buffer = new byte[MAX_REASON_BYTES];
+    var length = 0;
+    var end = System.nanoTime() + timeout.toNanos();
+    try (body) {
+      var n = 0;
+      while (n >= 0 && length < buffer.length && end - System.nanoTime() > 0) {
+        n =
+            new IdleLimitedInputStream(body, Duration.ofNanos(end - System.nanoTime()), call)
+                .read(buffer, length, buffer.length - length);
+        length += Math.max(n, 0);
+      }
+    } catch (IOException | GcsClientException _) {
+      // A broken or stalled body: report what arrived.
+    }
+    return length == 0 ? "" : ": " + new String(buffer, 0, length, UTF_8);
   }
 }
