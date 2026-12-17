@@ -405,8 +405,8 @@ final class GcsClientImpl implements GcsClient {
   private void cancel(URI session) {
     try {
       send(request(session).DELETE(), BodyHandlers.discarding());
-    } catch (GcsClientException _) {
-      // Best effort: an abandoned session expires on its own.
+    } catch (RuntimeException _) {
+      // Best effort, never masking the failure: an abandoned session expires on its own.
     }
   }
 
@@ -421,12 +421,25 @@ final class GcsClientImpl implements GcsClient {
             .headers()
             .firstValue("Location")
             .orElseThrow(() -> GcsClientException.noResponse("No upload session location", null));
+    return sessionUri(location);
+  }
+
+  /**
+   * The location as an absolute http(s) URI with a host. It holds the upload_id, so neither it nor
+   * a parse error goes in the message.
+   */
+  private static URI sessionUri(String location) {
     try {
-      return URI.create(location);
+      var uri = URI.create(location);
+      var http =
+          "http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme());
+      if (uri.isAbsolute() && http && uri.getHost() != null) {
+        return uri;
+      }
     } catch (IllegalArgumentException _) {
-      // The location holds the upload_id, so neither it nor the parse error goes in the message.
-      throw GcsClientException.noResponse("Invalid upload session location", null);
+      // Reported below, like any other invalid location.
     }
+    throw GcsClientException.noResponse("Invalid upload session location", null);
   }
 
   /** Sends a full chunk that doesn't end the upload, and checks GCS persisted all of it. */
