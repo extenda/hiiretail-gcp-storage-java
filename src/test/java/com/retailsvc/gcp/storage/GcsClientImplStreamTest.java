@@ -484,6 +484,15 @@ class GcsClientImplStreamTest {
   }
 
   @Test
+  void openFailureReasonShowsFormatCharactersAsSpaces() {
+    server.enqueue(respond(503, "\ufeffbusy\u202Egnissim\u200Bfile"));
+
+    assertThatExceptionOfType(GcsClientException.class)
+        .isThrownBy(() -> client.open("b", "o"))
+        .withMessage("GET /storage/v1/b/b/o/o returned 503: busy gnissim file");
+  }
+
+  @Test
   @Timeout(5)
   void openFailureWithPartlySentBodyReportsWhatArrivedAfterTheTimeout() {
     server.enqueue(stallBody(503, "busy"));
