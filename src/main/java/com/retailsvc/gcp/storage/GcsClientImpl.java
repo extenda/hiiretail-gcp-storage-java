@@ -427,19 +427,20 @@ final class GcsClientImpl implements GcsClient {
             .headers()
             .firstValue("Location")
             .orElseThrow(() -> GcsClientException.noResponse("No upload session location", null));
-    return sessionUri(location);
+    return sessionUri(location, endpoint);
   }
 
   /**
-   * The location as an absolute http(s) URI with a host. It holds the upload_id, so neither it nor
-   * a parse error goes in the message.
+   * The location as an absolute URI with a host, on the endpoint's scheme: the bearer token goes
+   * with it, so an https endpoint never sends it in cleartext. The host may differ, as emulators
+   * answer with their own. The location holds the upload_id, so neither it nor a parse error goes
+   * in the message.
    */
-  private static URI sessionUri(String location) {
+  static URI sessionUri(String location, String endpoint) {
     try {
       var uri = URI.create(location);
-      var http =
-          "http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme());
-      if (uri.isAbsolute() && http && uri.getHost() != null) {
+      var scheme = URI.create(endpoint).getScheme();
+      if (uri.isAbsolute() && scheme.equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null) {
         return uri;
       }
     } catch (IllegalArgumentException _) {
