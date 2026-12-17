@@ -52,6 +52,11 @@ final class GcsClientImpl implements GcsClient {
   /** The slowest upload rate a chunk's deadline allows for, on top of the request timeout. */
   private static final int MIN_UPLOAD_BYTES_PER_SECOND = 128 * 1024;
 
+  /**
+   * @param downloads the client for {@link #open}, on HTTP/1.1
+   */
+  record HttpClients(HttpClient main, HttpClient downloads) {}
+
   private final HttpClient http;
 
   /** For {@link #open}: one HTTP/1.1 connection per stream, so an unread stream stalls no other. */
@@ -67,22 +72,20 @@ final class GcsClientImpl implements GcsClient {
   private volatile boolean closed;
 
   /**
-   * @param downloads the client for {@link #open}, on HTTP/1.1
    * @param atomicMove whether the server supports the atomic {@code moveTo}; emulators don't
    * @param maxConcurrency the most uploads {@link #saveAll} runs at once, across calls
    * @param chunkSize the bytes a streamed upload sends per request, a multiple of 256 KiB
    */
   GcsClientImpl(
-      HttpClient http,
-      HttpClient downloads,
+      HttpClients clients,
       Credentials credentials,
       String endpoint,
       Duration timeout,
       boolean atomicMove,
       int maxConcurrency,
       int chunkSize) {
-    this.http = http;
-    this.downloads = downloads;
+    this.http = clients.main();
+    this.downloads = clients.downloads();
     this.credentials = credentials;
     this.endpoint = endpoint;
     this.timeout = timeout;
