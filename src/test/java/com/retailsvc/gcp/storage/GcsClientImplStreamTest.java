@@ -15,11 +15,14 @@ import com.retailsvc.gcp.storage.StubServer.Responder;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URI;
 import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
@@ -154,9 +157,9 @@ class GcsClientImplStreamTest {
   @Test
   void chunkDeadlineAllowsForTheChunkSize() {
     var content = content(10);
-    server.enqueue(session(), delayed(Duration.ofMillis(500), finalized(content)));
+    server.enqueue(session(), delayed(Duration.ofMillis(600), finalized(content)));
 
-    try (var impatient = client(Duration.ofMillis(200))) {
+    try (var impatient = client(Duration.ofMillis(500))) {
       impatient.save("b", "o", stream(content), null);
     }
     assertThat(server.requests()).hasSize(2);
@@ -269,9 +272,16 @@ class GcsClientImplStreamTest {
     assertCancelled();
   }
 
-  @Test
-  void invalidSessionLocationIsReportedWithoutIt() {
-    server.enqueue(respond(200, "", "Location", "http://bad host/session?upload_id=1"));
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "http://bad host/session?upload_id=1",
+        "/session?upload_id=1",
+        "ftp://host/session?upload_id=1",
+        "http:session?upload_id=1"
+      })
+  void invalidSessionLocationIsReportedWithoutIt(String location) {
+    server.enqueue(respond(200, "", "Location", location));
 
     var hello = stream(HELLO);
 
@@ -280,6 +290,40 @@ class GcsClientImplStreamTest {
         .withMessage("Invalid upload session location")
         .withNoCause();
     assertThat(server.requests()).hasSize(1);
+  }
+
+  @Test
+  void failingCancelKeepsTheOriginalFailure() {
+    var calls = new AtomicInteger();
+    var credentials =
+        new GoogleCredentials(
+            GoogleCredentials.newBuilder().setAccessToken(new AccessToken("t", null))) {
+          @Override
+          public Map<String, List<String>> getRequestMetadata(URI uri) throws IOException {
+            if (calls.incrementAndGet() > 2) {
+              throw new IllegalStateException("no token");
+            }
+            return super.getRequestMetadata(uri);
+          }
+        };
+    server.enqueue(session(), respond(503, "{}"));
+    var hello = stream(HELLO);
+
+    try (var failingCancel =
+        new GcsClientImpl(
+            new GcsClientImpl.HttpClients(HttpClient.newHttpClient(), HttpClient.newHttpClient()),
+            credentials,
+            server.url(),
+            Duration.ofSeconds(5),
+            true,
+            16,
+            CHUNK)) {
+      assertThatExceptionOfType(GcsClientException.class)
+          .isThrownBy(() -> failingCancel.save("b", "o", hello, null))
+          .satisfies(e -> assertThat(e.status()).isEqualTo(503));
+    }
+    assertThat(calls).hasValue(3);
+    assertThat(server.requests()).hasSize(2);
   }
 
   @ParameterizedTest
@@ -379,8 +423,29 @@ class GcsClientImplStreamTest {
 
     assertThatExceptionOfType(GcsClientException.class)
         .isThrownBy(() -> client.open("b", "o"))
-        .withMessage("GET /storage/v1/b/b/o/o returned 503")
+        .withMessage("GET /storage/v1/b/b/o/o returned 503: busy")
         .satisfies(e -> assertThat(e.retryable()).isTrue());
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {403, 503})
+  void openFailureCarriesTheReason(int status) {
+    var reason = "{\"error\":{\"code\":%d,\"message\":\"denied or busy\"}}".formatted(status);
+    server.enqueue(respond(status, reason));
+
+    assertThatExceptionOfType(GcsClientException.class)
+        .isThrownBy(() -> client.open("b", "o"))
+        .withMessage("GET /storage/v1/b/b/o/o returned %d: %s", status, reason)
+        .satisfies(e -> assertThat(e.status()).isEqualTo(status));
+  }
+
+  @Test
+  void openFailureReasonIsCutAt8KiB() {
+    server.enqueue(respond(503, "x".repeat(20 * 1024)));
+
+    assertThatExceptionOfType(GcsClientException.class)
+        .isThrownBy(() -> client.open("b", "o"))
+        .withMessage("GET /storage/v1/b/b/o/o returned 503: " + "x".repeat(8 * 1024));
   }
 
   @Test
@@ -388,9 +453,12 @@ class GcsClientImplStreamTest {
   void openFailureWithStalledBodyFailsWithoutReadingIt() {
     server.enqueue(stallBody(503));
 
-    assertThatExceptionOfType(GcsClientException.class)
-        .isThrownBy(() -> client.open("b", "o"))
-        .satisfies(e -> assertThat(e.status()).isEqualTo(503));
+    try (var impatient = client(Duration.ofMillis(500))) {
+      assertThatExceptionOfType(GcsClientException.class)
+          .isThrownBy(() -> impatient.open("b", "o"))
+          .withMessage("GET /storage/v1/b/b/o/o returned 503")
+          .satisfies(e -> assertThat(e.status()).isEqualTo(503));
+    }
   }
 
   @Test
@@ -398,11 +466,11 @@ class GcsClientImplStreamTest {
   void stalledOpenReadTimesOutAndClosesTheStream() throws IOException {
     server.enqueue(stallBody());
 
-    try (var impatient = client(Duration.ofMillis(300));
+    try (var impatient = client(Duration.ofMillis(500));
         var content = impatient.open("b", "o").orElseThrow()) {
       assertThatExceptionOfType(GcsClientException.class)
           .isThrownBy(content::read)
-          .withMessage("GET /storage/v1/b/b/o/o read timed out after PT0.3S")
+          .withMessage("GET /storage/v1/b/b/o/o read timed out after PT0.5S")
           .withCauseInstanceOf(TimeoutException.class)
           .satisfies(e -> assertThat(e.retryable()).isTrue());
       assertThatExceptionOfType(GcsClientException.class).isThrownBy(content::read);
@@ -411,29 +479,34 @@ class GcsClientImplStreamTest {
 
   @Test
   void idleLimitAppliesToEachReadNotTheWholeStream() throws IOException {
+    var dripped = content(20);
     server.enqueue(
         (request, exchange) -> {
-          exchange.getResponseHeaders().add("x-goog-hash", HELLO_HASH);
-          exchange.sendResponseHeaders(200, HELLO.length);
-          for (var b : HELLO) {
-            LockSupport.parkNanos(Duration.ofMillis(150).toNanos());
+          exchange
+              .getResponseHeaders()
+              .add("x-goog-hash", "crc32c=" + Checksum.crc32cBase64(dripped));
+          exchange.sendResponseHeaders(200, dripped.length);
+          for (var b : dripped) {
+            LockSupport.parkNanos(Duration.ofMillis(50).toNanos());
             exchange.getResponseBody().write(b);
             exchange.getResponseBody().flush();
           }
           exchange.close();
         });
 
-    try (var impatient = client(Duration.ofMillis(300));
+    var start = System.nanoTime();
+    try (var impatient = client(Duration.ofMillis(500));
         var content = impatient.open("b", "o").orElseThrow()) {
-      assertThat(content.readAllBytes()).isEqualTo(HELLO);
+      assertThat(content.readAllBytes()).isEqualTo(dripped);
     }
+    assertThat(Duration.ofNanos(System.nanoTime() - start)).isGreaterThan(Duration.ofMillis(500));
   }
 
   @Test
   @Timeout(5)
   void closeAbortsUnreadOpenStreamAfterTheRequestTimeout() {
     server.enqueue(stallBody());
-    var impatient = client(Duration.ofMillis(200));
+    var impatient = client(Duration.ofMillis(500));
 
     assertThat(impatient.open("b", "o")).isPresent();
     impatient.close();
