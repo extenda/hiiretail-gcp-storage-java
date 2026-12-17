@@ -113,13 +113,15 @@ try (GcsClient client = new GcsClientFactory()
   same for `overwrite`). Use a typed matcher such as `any(byte[].class)`.
 * **Open streams:** each read gets the request timeout as an idle limit, so a read from a stalled
   server fails with a retryable `GcsClientException` and closes the stream; the stream as a whole
-  has no deadline. Read the stream promptly and close it. `open` uses an HTTP/1.1 client of its
-  own, so a stream read slowly or not at all doesn't stall `load`, `save`, `saveAll` or other open
-  streams. Each open stream holds its own TCP/TLS connection, and the JDK sets no per-host limit on
-  them; a stream read to the end returns its connection to the pool, one closed early drops it.
-  The second client costs one more selector thread per `GcsClient`. `close()` on the client waits
-  up to the request timeout for calls in flight on both clients, then aborts them, including
-  streams still open.
+  has no deadline. Read the stream promptly and close it. Every read checks the idle limit, so wrap
+  the stream in a `BufferedInputStream` to read it a byte at a time. When `open` fails with an
+  error status, the message carries at most 8 KiB of the server's reason, as much as arrives within
+  the request timeout. `open` uses an HTTP/1.1 client of its own, so a stream read slowly or not at
+  all doesn't stall `load`, `save`, `saveAll` or other open streams. Each open stream holds its own
+  TCP/TLS connection, and the JDK sets no per-host limit on them; a stream read to the end returns
+  its connection to the pool, one closed early drops it. The second client costs one more selector
+  thread per `GcsClient`. `close()` on the client waits up to the request timeout for calls in
+  flight on both clients, then aborts them, including streams still open.
 * **Existing files:** `save`, `saveAll`, `move` and `moveAcrossBuckets` never replace a file; they
   fail with `AlreadyExistsException`. Use `overwrite` to replace one.
 * **Move:** `move` renames a file within a bucket atomically. `moveAcrossBuckets` copies the file to
