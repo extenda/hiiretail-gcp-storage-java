@@ -19,10 +19,14 @@ import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Map;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class GcsClientImplStreamTest {
 
@@ -259,6 +263,34 @@ class GcsClientImplStreamTest {
   }
 
   @Test
+  void invalidSessionLocationIsReportedWithoutIt() {
+    server.enqueue(respond(200, "", "Location", "http://bad host/session?upload_id=1"));
+
+    var hello = stream(HELLO);
+
+    assertThatExceptionOfType(GcsClientException.class)
+        .isThrownBy(() -> client.save("b", "o", hello, null))
+        .withMessage("Invalid upload session location")
+        .withNoCause();
+    assertThat(server.requests()).hasSize(1);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"not json", "{}", "[]", "{\"generation\":\"x\"}"})
+  void unreadableFinalResponseFailsNotRetryablyWithoutTheBody(String body) {
+    server.enqueue(session(), respond(200, body));
+
+    var hello = stream(HELLO);
+
+    assertThatExceptionOfType(GcsClientException.class)
+        .isThrownBy(() -> client.save("b", "o", hello, null))
+        .withMessage("Unreadable upload response for gs://b/o; the file may be stored unverified")
+        .satisfies(e -> assertThat(e.status()).isEqualTo(200))
+        .satisfies(e -> assertThat(e.retryable()).isFalse());
+    assertThat(server.requests()).hasSize(2);
+  }
+
+  @Test
   void finalizedFileWithoutCrc32cIsKept() {
     server.enqueue(session(), respond(200, "{\"generation\":\"5\"}"));
 
@@ -274,7 +306,8 @@ class GcsClientImplStreamTest {
     var hello = stream(HELLO);
 
     assertThatExceptionOfType(ChecksumMismatchException.class)
-        .isThrownBy(() -> client.overwrite("b", "o", hello, null));
+        .isThrownBy(() -> client.overwrite("b", "o", hello, null))
+        .satisfies(e -> assertThat(e.retryable()).isTrue());
     var delete = server.requests().getLast();
     assertThat(delete.method()).isEqualTo("DELETE");
     assertThat(delete.uri().getRawPath()).isEqualTo("/storage/v1/b/b/o/o");
@@ -290,7 +323,8 @@ class GcsClientImplStreamTest {
     assertThatExceptionOfType(ChecksumMismatchException.class)
         .isThrownBy(() -> client.save("b", "o", hello, null))
         .withMessageContaining("deleting the stored file failed")
-        .satisfies(e -> assertThat(e.getSuppressed()).hasSize(1));
+        .satisfies(e -> assertThat(e.getSuppressed()).hasSize(1))
+        .satisfies(e -> assertThat(e.retryable()).isFalse());
   }
 
   @Test
@@ -350,6 +384,42 @@ class GcsClientImplStreamTest {
     assertThatExceptionOfType(GcsClientException.class)
         .isThrownBy(() -> client.open("b", "o"))
         .satisfies(e -> assertThat(e.status()).isEqualTo(503));
+  }
+
+  @Test
+  @Timeout(3)
+  void stalledOpenReadTimesOutAndClosesTheStream() throws IOException {
+    server.enqueue(stallBody());
+
+    try (var impatient = client(Duration.ofMillis(300));
+        var content = impatient.open("b", "o").orElseThrow()) {
+      assertThatExceptionOfType(GcsClientException.class)
+          .isThrownBy(content::read)
+          .withMessage("GET /storage/v1/b/b/o/o read timed out after PT0.3S")
+          .withCauseInstanceOf(TimeoutException.class)
+          .satisfies(e -> assertThat(e.retryable()).isTrue());
+      assertThatExceptionOfType(GcsClientException.class).isThrownBy(content::read);
+    }
+  }
+
+  @Test
+  void idleLimitAppliesToEachReadNotTheWholeStream() throws IOException {
+    server.enqueue(
+        (request, exchange) -> {
+          exchange.getResponseHeaders().add("x-goog-hash", HELLO_HASH);
+          exchange.sendResponseHeaders(200, HELLO.length);
+          for (var b : HELLO) {
+            LockSupport.parkNanos(Duration.ofMillis(150).toNanos());
+            exchange.getResponseBody().write(b);
+            exchange.getResponseBody().flush();
+          }
+          exchange.close();
+        });
+
+    try (var impatient = client(Duration.ofMillis(300));
+        var content = impatient.open("b", "o").orElseThrow()) {
+      assertThat(content.readAllBytes()).isEqualTo(HELLO);
+    }
   }
 
   @Test
