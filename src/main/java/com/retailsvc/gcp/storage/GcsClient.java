@@ -31,15 +31,17 @@ public interface GcsClient extends AutoCloseable {
    *
    * <p>Once the upload has started, the stream is consumed even when the call fails, so a retry
    * needs a fresh stream: the same one would upload only what is left of it. A failure before it
-   * starts (an existing file, a closed client, credentials) leaves the stream unread. Reading the
-   * stream has no deadline: a source that stalls blocks the call, and neither the request timeout
-   * nor {@link #close} can abort it.
+   * starts (a file that exists when it starts, a closed client, credentials) leaves the stream
+   * unread. Reading the stream has no deadline: a source that stalls blocks the call, and neither
+   * the request timeout nor {@link #close} can abort it.
    *
    * @param contentType the content type, or {@code null} for {@code application/octet-stream}
-   * @throws AlreadyExistsException if the file exists, before any content is sent
+   * @throws AlreadyExistsException if the file exists. Usually before any content is read, but a
+   *     file created concurrently is reported by the last chunk, after the stream is consumed
    * @throws ChecksumMismatchException if the stored file doesn't match the stream's crc32c. The
-   *     stored file is deleted, so no file is left at the name; if that delete fails, the message
-   *     says so, and a retry fails with {@link AlreadyExistsException}
+   *     stored file is deleted, so no file is left at the name. If that delete fails, the message
+   *     says so, the wrong file may remain and needs deleting by hand, and the exception is not
+   *     {@link GcsClientException#retryable() retryable}
    */
   void save(String bucket, String name, InputStream content, String contentType);
 
@@ -49,13 +51,15 @@ public interface GcsClient extends AutoCloseable {
    *
    * <p>Once the upload has started, the stream is consumed even when the call fails, so a retry
    * needs a fresh stream: the same one would upload only what is left of it. A failure before it
-   * starts (an existing file, a closed client, credentials) leaves the stream unread. Reading the
-   * stream has no deadline: a source that stalls blocks the call, and neither the request timeout
-   * nor {@link #close} can abort it.
+   * starts (a file that exists when it starts, a closed client, credentials) leaves the stream
+   * unread. Reading the stream has no deadline: a source that stalls blocks the call, and neither
+   * the request timeout nor {@link #close} can abort it.
    *
    * @param contentType the content type, or {@code null} for {@code application/octet-stream}
    * @throws ChecksumMismatchException if the stored file doesn't match the stream's crc32c. If the
-   *     server stored it anyway, it is deleted, and the previous version, already replaced, is gone
+   *     server stored it anyway, it is deleted, and the previous version, already replaced, is
+   *     gone. If that delete fails, the wrong file may remain, and the exception is not {@link
+   *     GcsClientException#retryable() retryable}
    */
   void overwrite(String bucket, String name, InputStream content, String contentType);
 

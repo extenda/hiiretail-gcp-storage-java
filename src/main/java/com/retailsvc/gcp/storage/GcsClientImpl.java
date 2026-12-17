@@ -324,7 +324,8 @@ final class GcsClientImpl implements GcsClient {
       var kept =
           new ChecksumMismatchException(
               mismatch + "; deleting the stored file failed: " + e.getMessage(),
-              response.statusCode());
+              response.statusCode(),
+              false);
       kept.addSuppressed(e);
       throw kept;
     }
