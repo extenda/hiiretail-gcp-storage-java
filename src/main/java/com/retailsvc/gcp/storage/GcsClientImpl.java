@@ -53,6 +53,10 @@ final class GcsClientImpl implements GcsClient {
   private static final int MIN_UPLOAD_BYTES_PER_SECOND = 128 * 1024;
 
   private final HttpClient http;
+
+  /** For {@link #open}: one HTTP/1.1 connection per stream, so an unread stream stalls no other. */
+  private final HttpClient downloads;
+
   private final Credentials credentials;
   private final String endpoint;
   private final Duration timeout;
@@ -63,12 +67,14 @@ final class GcsClientImpl implements GcsClient {
   private volatile boolean closed;
 
   /**
+   * @param downloads the client for {@link #open}, on HTTP/1.1
    * @param atomicMove whether the server supports the atomic {@code moveTo}; emulators don't
    * @param maxConcurrency the most uploads {@link #saveAll} runs at once, across calls
    * @param chunkSize the bytes a streamed upload sends per request, a multiple of 256 KiB
    */
   GcsClientImpl(
       HttpClient http,
+      HttpClient downloads,
       Credentials credentials,
       String endpoint,
       Duration timeout,
@@ -76,6 +82,7 @@ final class GcsClientImpl implements GcsClient {
       int maxConcurrency,
       int chunkSize) {
     this.http = http;
+    this.downloads = downloads;
     this.credentials = credentials;
     this.endpoint = endpoint;
     this.timeout = timeout;
@@ -168,7 +175,7 @@ final class GcsClientImpl implements GcsClient {
   @Override
   public Optional<InputStream> open(String bucket, String name) {
     var uri = uri(STORAGE + ref(bucket, name), "alt", "media");
-    var response = send(request(uri).GET(), BodyHandlers.ofInputStream());
+    var response = send(downloads, request(uri).GET(), BodyHandlers.ofInputStream(), timeout);
     if (response.statusCode() == HTTP_NOT_FOUND) {
       discard(response.body());
       return Optional.empty();
@@ -251,15 +258,27 @@ final class GcsClientImpl implements GcsClient {
   @Override
   public void close() {
     closed = true;
-    http.shutdown();
+    var clients = List.of(http, downloads);
+    clients.forEach(HttpClient::shutdown);
     try {
-      if (!http.awaitTermination(timeout)) {
-        http.shutdownNow();
+      if (!terminated(clients, System.nanoTime() + timeout.toNanos())) {
+        clients.forEach(HttpClient::shutdownNow);
       }
     } catch (InterruptedException _) {
-      http.shutdownNow();
+      clients.forEach(HttpClient::shutdownNow);
       Thread.currentThread().interrupt();
     }
+  }
+
+  /** Waits for every client to finish its calls, all by one deadline in nanos. */
+  private static boolean terminated(List<HttpClient> clients, long deadline)
+      throws InterruptedException {
+    for (var client : clients) {
+      if (!client.awaitTermination(Duration.ofNanos(deadline - System.nanoTime()))) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private void upload(
@@ -543,9 +562,14 @@ final class GcsClientImpl implements GcsClient {
 
   private <T> HttpResponse<T> send(
       HttpRequest.Builder request, BodyHandler<T> handler, Duration deadline) {
+    return send(http, request, handler, deadline);
+  }
+
+  private <T> HttpResponse<T> send(
+      HttpClient client, HttpRequest.Builder request, BodyHandler<T> handler, Duration deadline) {
     var built = request.build();
     var call = call(built);
-    var response = http.sendAsync(built, handler);
+    var response = client.sendAsync(built, handler);
     try {
       return response.get(deadline.toMillis(), TimeUnit.MILLISECONDS);
     } catch (ExecutionException e) {

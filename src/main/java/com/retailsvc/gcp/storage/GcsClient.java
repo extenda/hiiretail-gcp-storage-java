@@ -88,8 +88,9 @@ public interface GcsClient extends AutoCloseable {
    * <p>The request timeout covers the response headers, then each read on its own: a read that gets
    * no data within it closes the stream and throws a retryable {@link GcsClientException}. The
    * whole stream has no deadline. Read the stream promptly and close it, before closing the client.
-   * Unread content fills the connection's HTTP/2 flow-control window, which the client's other
-   * calls share, so an open stream left unread can stall them, other open streams included.
+   * Each open stream has its own HTTP/1.1 connection, so a stream read slowly or not at all stalls
+   * no other call and no other stream; a stream read to the end returns its connection for reuse,
+   * one closed early drops it.
    *
    * @return the content, or empty if the file doesn't exist
    * @throws ChecksumMismatchException from the read that reaches the end, if the content doesn't

@@ -88,8 +88,12 @@ public class GcsClientFactory {
         emulator.isPresent()
             ? GoogleCredentials.create(new AccessToken("emulator", null))
             : applicationDefault();
+    var client = http.build();
+    // open() streams get their own HTTP/1.1 connections; see GcsClientImpl#downloads.
+    var downloads = http.version(HttpClient.Version.HTTP_1_1).build();
     return new GcsClientImpl(
-        http.build(),
+        client,
+        downloads,
         credentials,
         emulator.orElse(GCS_ENDPOINT),
         timeout,
