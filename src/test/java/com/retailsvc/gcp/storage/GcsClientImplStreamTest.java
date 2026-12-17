@@ -44,8 +44,16 @@ class GcsClientImplStreamTest {
   }
 
   private GcsClient client(Duration timeout) {
-    return new GcsClientImpl(
+    return client(
         HttpClient.newHttpClient(),
+        HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build(),
+        timeout);
+  }
+
+  private GcsClient client(HttpClient http, HttpClient downloads, Duration timeout) {
+    return new GcsClientImpl(
+        http,
+        downloads,
         GoogleCredentials.create(new AccessToken("t", null)),
         server.url(),
         timeout,
@@ -430,6 +438,32 @@ class GcsClientImplStreamTest {
 
     assertThat(impatient.open("b", "o")).isPresent();
     impatient.close();
+  }
+
+  @Test
+  void openGoesThroughTheDownloadsClientOnly() throws IOException {
+    var http = HttpClient.newHttpClient();
+    var downloads = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+    server.enqueue(respond(200, "hello", "x-goog-hash", HELLO_HASH));
+    http.shutdownNow();
+
+    try (var split = client(http, downloads, Duration.ofSeconds(5));
+        var content = split.open("b", "o").orElseThrow()) {
+      assertThat(content.readAllBytes()).isEqualTo(HELLO);
+      assertThatExceptionOfType(GcsClientException.class).isThrownBy(() -> split.load("b", "o"));
+    }
+    assertThat(server.requests()).hasSize(1);
+  }
+
+  @Test
+  void closeShutsDownBothClients() {
+    var http = HttpClient.newHttpClient();
+    var downloads = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+
+    client(http, downloads, Duration.ofSeconds(5)).close();
+
+    assertThat(http.isTerminated()).isTrue();
+    assertThat(downloads.isTerminated()).isTrue();
   }
 
   @Test

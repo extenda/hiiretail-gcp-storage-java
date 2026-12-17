@@ -65,6 +65,7 @@ class GcsClientImplTest {
       GoogleCredentials credentials, Duration timeout, boolean atomicMove, int maxConcurrency) {
     return new GcsClientImpl(
         HttpClient.newHttpClient(),
+        HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build(),
         credentials,
         server.url(),
         timeout,
