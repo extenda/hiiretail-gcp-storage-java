@@ -173,9 +173,9 @@ final class GcsClientImpl implements GcsClient {
       discard(response.body());
       return Optional.empty();
     }
+    var body = new IdleLimitedInputStream(ok(response).body(), timeout, call(response.request()));
     return Optional.of(
-        new VerifyingInputStream(
-            ok(response).body(), actual -> verifyDownload(response, bucket, name, actual)));
+        new VerifyingInputStream(body, actual -> verifyDownload(response, bucket, name, actual)));
   }
 
   private static void verifyDownload(
