@@ -100,6 +100,18 @@ class GcsClientFactoryTest {
     clients.downloads().shutdownNow();
   }
 
+  @Test
+  void keepsBothClientsOnHttp11ForAnEmulator() {
+    var clients = GcsClientFactory.httpClients(true);
+
+    assertThat(clients.downloads()).isNotSameAs(clients.main());
+    assertThat(clients.downloads().version()).isEqualTo(HttpClient.Version.HTTP_1_1);
+    assertThat(clients.main().version()).isEqualTo(HttpClient.Version.HTTP_1_1);
+    assertThat(clients.downloads().connectTimeout()).isEqualTo(clients.main().connectTimeout());
+    clients.main().shutdownNow();
+    clients.downloads().shutdownNow();
+  }
+
   private void assertStalledCallTimesOut(GcsClientFactory factory) {
     server.enqueue(stallBody());
     try (var client = factory.create()) {

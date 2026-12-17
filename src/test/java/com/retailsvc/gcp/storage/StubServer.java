@@ -101,8 +101,15 @@ final class StubServer implements AutoCloseable {
 
   /** Sends a status and headers promising a body, then never sends it. */
   static Responder stallBody(int status) {
+    return stallBody(status, "");
+  }
+
+  /** Sends a status and headers promising a body, then only its start. */
+  static Responder stallBody(int status, String start) {
     return (request, exchange) -> {
-      exchange.sendResponseHeaders(status, 10);
+      var bytes = start.getBytes(UTF_8);
+      exchange.sendResponseHeaders(status, bytes.length + 10L);
+      exchange.getResponseBody().write(bytes);
       exchange.getResponseBody().flush();
       try {
         // Never counted down: only the interrupt from close() ends the wait.

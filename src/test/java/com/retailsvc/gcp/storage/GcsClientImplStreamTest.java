@@ -22,13 +22,14 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class GcsClientImplStreamTest {
@@ -278,6 +279,7 @@ class GcsClientImplStreamTest {
         "http://bad host/session?upload_id=1",
         "/session?upload_id=1",
         "ftp://host/session?upload_id=1",
+        "https://host/session?upload_id=1",
         "http:session?upload_id=1"
       })
   void invalidSessionLocationIsReportedWithoutIt(String location) {
@@ -292,15 +294,37 @@ class GcsClientImplStreamTest {
     assertThat(server.requests()).hasSize(1);
   }
 
+  @ParameterizedTest
+  @CsvSource({
+    "https://storage.googleapis.com, https://storage.googleapis.com/upload?upload_id=1",
+    "http://localhost:9023, http://0.0.0.0:9023/upload?upload_id=1"
+  })
+  void sessionLocationOnTheEndpointSchemeIsAccepted(String endpoint, String location) {
+    assertThat(GcsClientImpl.sessionUri(location, endpoint)).isEqualTo(URI.create(location));
+  }
+
+  @Test
+  void cleartextSessionLocationFromAnHttpsEndpointIsRejected() {
+    assertThatExceptionOfType(GcsClientException.class)
+        .isThrownBy(
+            () ->
+                GcsClientImpl.sessionUri(
+                    "http://storage.googleapis.com/upload?upload_id=1",
+                    GcsClientFactory.GCS_ENDPOINT))
+        .withMessage("Invalid upload session location")
+        .withNoCause();
+  }
+
   @Test
   void failingCancelKeepsTheOriginalFailure() {
-    var calls = new AtomicInteger();
+    var cancelRefused = new AtomicBoolean();
     var credentials =
         new GoogleCredentials(
             GoogleCredentials.newBuilder().setAccessToken(new AccessToken("t", null))) {
           @Override
           public Map<String, List<String>> getRequestMetadata(URI uri) throws IOException {
-            if (calls.incrementAndGet() > 2) {
+            if (server.requests().size() >= 2) {
+              cancelRefused.set(true);
               throw new IllegalStateException("no token");
             }
             return super.getRequestMetadata(uri);
@@ -322,7 +346,7 @@ class GcsClientImplStreamTest {
           .isThrownBy(() -> failingCancel.save("b", "o", hello, null))
           .satisfies(e -> assertThat(e.status()).isEqualTo(503));
     }
-    assertThat(calls).hasValue(3);
+    assertThat(cancelRefused).isTrue();
     assertThat(server.requests()).hasSize(2);
   }
 
@@ -440,17 +464,41 @@ class GcsClientImplStreamTest {
   }
 
   @Test
-  void openFailureReasonIsCutAt8KiB() {
-    server.enqueue(respond(503, "x".repeat(20 * 1024)));
+  void openFailureReasonIsCutAt8KiBWithoutSplittingACharacter() {
+    // 8 KiB holds 2730 three-byte characters and two bytes of the next, which are dropped.
+    server.enqueue(respond(503, "€".repeat(20 * 1024)));
 
     assertThatExceptionOfType(GcsClientException.class)
         .isThrownBy(() -> client.open("b", "o"))
-        .withMessage("GET /storage/v1/b/b/o/o returned 503: " + "x".repeat(8 * 1024));
+        .withMessage("GET /storage/v1/b/b/o/o returned 503: " + "€".repeat(2730));
+  }
+
+  @Test
+  void openFailureReasonIsOnePrintableLine() {
+    server.enqueue(
+        respond(503, "\r\nbusy\r\n\tERROR forged\u0000\u001b[31m  line\u0085\u2028end\n"));
+
+    assertThatExceptionOfType(GcsClientException.class)
+        .isThrownBy(() -> client.open("b", "o"))
+        .withMessage("GET /storage/v1/b/b/o/o returned 503: busy ERROR forged [31m line end");
+  }
+
+  @Test
+  @Timeout(5)
+  void openFailureWithPartlySentBodyReportsWhatArrivedAfterTheTimeout() {
+    server.enqueue(stallBody(503, "busy"));
+
+    try (var impatient = client(Duration.ofMillis(500))) {
+      assertThatExceptionOfType(GcsClientException.class)
+          .isThrownBy(() -> impatient.open("b", "o"))
+          .withMessage("GET /storage/v1/b/b/o/o returned 503: busy")
+          .satisfies(e -> assertThat(e.status()).isEqualTo(503));
+    }
   }
 
   @Test
   @Timeout(2)
-  void openFailureWithStalledBodyFailsWithoutReadingIt() {
+  void openFailureWithStalledBodyReportsTheStatusAfterTheTimeout() {
     server.enqueue(stallBody(503));
 
     try (var impatient = client(Duration.ofMillis(500))) {
