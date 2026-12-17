@@ -107,6 +107,8 @@ final class IdleLimitedInputStream extends InputStream {
   /**
    * Expires a read past its deadline, waits for the current one, or stops while none runs. The
    * expiry swaps out the very deadline it found past, so a read that started since is not touched.
+   * After close, a pending check stays queued on the JDK delayer, holding only the closed stream,
+   * until it is due: at most the idle limit.
    */
   private void check() {
     if (closed) {

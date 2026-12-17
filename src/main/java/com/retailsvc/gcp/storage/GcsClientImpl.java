@@ -669,7 +669,9 @@ final class GcsClientImpl implements GcsClient {
   /**
    * The start of a failed stream's body, for its message: at most {@value #MAX_REASON_BYTES} bytes
    * that arrive by the deadline, as a stalled body must not hold the failure back. One timer closes
-   * the stream at the deadline, which ends a stalled read. Closes the stream.
+   * the stream at the deadline, which ends a stalled read. Closes the stream. A cancelled timer
+   * stays queued on the JDK delayer, holding only the closed stream, until the deadline: at most
+   * the request timeout.
    *
    * @param deadline the call's deadline in {@link System#nanoTime} nanos
    */
