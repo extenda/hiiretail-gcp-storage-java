@@ -17,6 +17,9 @@ import java.net.http.HttpRequest.BodyPublishers;
 import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandler;
 import java.net.http.HttpResponse.BodyHandlers;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CodingErrorAction;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -35,6 +38,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.regex.Pattern;
 import java.util.zip.CRC32C;
 
 /** {@link GcsClient} over the GCS JSON API. */
@@ -54,6 +58,9 @@ final class GcsClientImpl implements GcsClient {
 
   /** The most of a failed stream's body that goes in the error message. */
   private static final int MAX_REASON_BYTES = 8 * 1024;
+
+  /** Control characters, line breaks and spaces, which a reason shows as one space. */
+  private static final Pattern UNPRINTABLE = Pattern.compile("[\\p{Cc}\\p{Z}]+");
 
   /**
    * @param downloads the client for {@link #open}, on HTTP/1.1
@@ -675,6 +682,21 @@ final class GcsClientImpl implements GcsClient {
     } catch (IOException | GcsClientException _) {
       // A broken or stalled body: report what arrived.
     }
-    return length == 0 ? "" : ": " + new String(buffer, 0, length, UTF_8);
+    var reason = printable(buffer, length);
+    return reason.isEmpty() ? "" : ": " + reason;
+  }
+
+  /**
+   * UTF-8 bytes as one printable line: a character cut off at the end is dropped, and runs of
+   * control characters, line breaks and spaces become one space, so the text can't forge log lines.
+   */
+  private static String printable(byte[] bytes, int length) {
+    var chars = CharBuffer.allocate(length);
+    UTF_8
+        .newDecoder()
+        .onMalformedInput(CodingErrorAction.REPLACE)
+        .onUnmappableCharacter(CodingErrorAction.REPLACE)
+        .decode(ByteBuffer.wrap(bytes, 0, length), chars, false);
+    return UNPRINTABLE.matcher(chars.flip()).replaceAll(" ").strip();
   }
 }
