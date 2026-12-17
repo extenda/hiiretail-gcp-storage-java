@@ -5,6 +5,7 @@ import static java.net.HttpURLConnection.HTTP_MULT_CHOICE;
 import static java.net.HttpURLConnection.HTTP_NOT_FOUND;
 import static java.net.HttpURLConnection.HTTP_PRECON_FAILED;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 import com.google.auth.Credentials;
 import java.io.IOException;
@@ -32,6 +33,7 @@ import java.util.Optional;
 import java.util.StringJoiner;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -188,13 +190,15 @@ final class GcsClientImpl implements GcsClient {
   @Override
   public Optional<InputStream> open(String bucket, String name) {
     var uri = uri(STORAGE + ref(bucket, name), "alt", "media");
-    var response = send(downloads, request(uri).GET(), BodyHandlers.ofInputStream(), timeout);
+    var request = request(uri).GET();
+    var deadline = System.nanoTime() + timeout.toNanos();
+    var response = send(downloads, request, BodyHandlers.ofInputStream(), timeout);
     if (response.statusCode() == HTTP_NOT_FOUND) {
       discard(response.body());
       return Optional.empty();
     }
     if (response.statusCode() >= HTTP_MULT_CHOICE) {
-      throw failure(response, reason(response.body(), call(response.request())));
+      throw failure(response, reason(response.body(), deadline));
     }
     var body = new IdleLimitedInputStream(response.body(), timeout, call(response.request()));
     return Optional.of(
@@ -664,23 +668,28 @@ final class GcsClientImpl implements GcsClient {
 
   /**
    * The start of a failed stream's body, for its message: at most {@value #MAX_REASON_BYTES} bytes
-   * that arrive within the request timeout, as a stalled body must not hold the failure back. Each
-   * read gets an idle limit of the time left. Closes the stream.
+   * that arrive by the deadline, as a stalled body must not hold the failure back. One timer closes
+   * the stream at the deadline, which ends a stalled read. Closes the stream.
+   *
+   * @param deadline the call's deadline in {@link System#nanoTime} nanos
    */
-  private String reason(InputStream body, String call) {
+  private static String reason(InputStream body, long deadline) {
     var buffer = new byte[MAX_REASON_BYTES];
     var length = 0;
-    var end = System.nanoTime() + timeout.toNanos();
+    var closer =
+        CompletableFuture.runAsync(
+            () -> discard(body),
+            CompletableFuture.delayedExecutor(deadline - System.nanoTime(), NANOSECONDS));
     try (body) {
       var n = 0;
-      while (n >= 0 && length < buffer.length && end - System.nanoTime() > 0) {
-        n =
-            new IdleLimitedInputStream(body, Duration.ofNanos(end - System.nanoTime()), call)
-                .read(buffer, length, buffer.length - length);
+      while (n >= 0 && length < buffer.length) {
+        n = body.read(buffer, length, buffer.length - length);
         length += Math.max(n, 0);
       }
-    } catch (IOException | GcsClientException _) {
+    } catch (IOException _) {
       // A broken or stalled body: report what arrived.
+    } finally {
+      closer.cancel(false);
     }
     var reason = printable(buffer, length);
     return reason.isEmpty() ? "" : ": " + reason;
