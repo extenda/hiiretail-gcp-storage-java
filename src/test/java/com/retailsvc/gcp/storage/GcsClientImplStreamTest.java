@@ -52,8 +52,7 @@ class GcsClientImplStreamTest {
 
   private GcsClient client(HttpClient http, HttpClient downloads, Duration timeout) {
     return new GcsClientImpl(
-        http,
-        downloads,
+        new GcsClientImpl.HttpClients(http, downloads),
         GoogleCredentials.create(new AccessToken("t", null)),
         server.url(),
         timeout,
