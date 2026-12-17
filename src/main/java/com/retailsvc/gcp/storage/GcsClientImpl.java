@@ -311,7 +311,7 @@ final class GcsClientImpl implements GcsClient {
 
   private void verifyUpload(
       HttpResponse<String> response, String sent, String bucket, String name) {
-    var stored = GcsJson.storedObject(response.body());
+    var stored = storedObject(response, bucket, name);
     if (stored.crc32c() == null || sent.equals(stored.crc32c())) {
       return;
     }
@@ -330,6 +330,24 @@ final class GcsClientImpl implements GcsClient {
       throw kept;
     }
     throw new ChecksumMismatchException(mismatch, response.statusCode());
+  }
+
+  /**
+   * The finalized file's metadata. An unreadable body leaves the file stored but unverified, so the
+   * error is not retryable; the body stays out of the message.
+   */
+  private static GcsJson.StoredObject storedObject(
+      HttpResponse<String> response, String bucket, String name) {
+    try {
+      return GcsJson.storedObject(response.body());
+    } catch (RuntimeException _) {
+      throw new GcsClientException(
+          "Unreadable upload response for gs://%s/%s; the file may be stored unverified"
+              .formatted(bucket, name),
+          response.statusCode(),
+          false,
+          null);
+    }
   }
 
   private HttpResponse<String> putChunks(
@@ -376,11 +394,17 @@ final class GcsClientImpl implements GcsClient {
             .header("Content-Type", "application/json; charset=UTF-8")
             .POST(BodyPublishers.ofString(GcsJson.uploadMetadata(name, contentType, null)));
     var response = created(send(request, BodyHandlers.ofString()), bucket, name);
-    return response
-        .headers()
-        .firstValue("Location")
-        .map(URI::create)
-        .orElseThrow(() -> GcsClientException.noResponse("No upload session location", null));
+    var location =
+        response
+            .headers()
+            .firstValue("Location")
+            .orElseThrow(() -> GcsClientException.noResponse("No upload session location", null));
+    try {
+      return URI.create(location);
+    } catch (IllegalArgumentException _) {
+      // The location holds the upload_id, so neither it nor the parse error goes in the message.
+      throw GcsClientException.noResponse("Invalid upload session location", null);
+    }
   }
 
   /** Sends a full chunk that doesn't end the upload, and checks GCS persisted all of it. */
