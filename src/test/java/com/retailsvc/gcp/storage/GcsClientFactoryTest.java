@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 
+import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.concurrent.TimeoutException;
 import org.junit.jupiter.api.AfterEach;
@@ -72,11 +73,43 @@ class GcsClientFactoryTest {
     assertThatIllegalArgumentException().isThrownBy(() -> factory.withMaxConcurrency(0));
   }
 
+  @ParameterizedTest
+  @ValueSource(ints = {0, -262144, 1000, 262145})
+  void rejectsChunkSizeThatIsNotAPositiveMultipleOf256KiB(int chunkSize) {
+    var factory = new GcsClientFactory();
+
+    assertThatIllegalArgumentException().isThrownBy(() -> factory.withChunkSize(chunkSize));
+  }
+
   @Test
   void ignoresBlankSetting() {
     System.setProperty(GcsClientFactory.EMULATOR_HOST, " ");
 
     assertThat(GcsClientFactory.setting(GcsClientFactory.EMULATOR_HOST)).isEmpty();
+  }
+
+  /** Proves the wiring only; the HTTP/2 stall it avoids was measured in a scratch experiment. */
+  @Test
+  void opensOnADistinctHttp11ClientAndKeepsTheMainClientOnHttp2() {
+    var clients = GcsClientFactory.httpClients(false);
+
+    assertThat(clients.downloads()).isNotSameAs(clients.main());
+    assertThat(clients.downloads().version()).isEqualTo(HttpClient.Version.HTTP_1_1);
+    assertThat(clients.main().version()).isEqualTo(HttpClient.Version.HTTP_2);
+    clients.main().shutdownNow();
+    clients.downloads().shutdownNow();
+  }
+
+  @Test
+  void keepsBothClientsOnHttp11ForAnEmulator() {
+    var clients = GcsClientFactory.httpClients(true);
+
+    assertThat(clients.downloads()).isNotSameAs(clients.main());
+    assertThat(clients.downloads().version()).isEqualTo(HttpClient.Version.HTTP_1_1);
+    assertThat(clients.main().version()).isEqualTo(HttpClient.Version.HTTP_1_1);
+    assertThat(clients.downloads().connectTimeout()).isEqualTo(clients.main().connectTimeout());
+    clients.main().shutdownNow();
+    clients.downloads().shutdownNow();
   }
 
   private void assertStalledCallTimesOut(GcsClientFactory factory) {

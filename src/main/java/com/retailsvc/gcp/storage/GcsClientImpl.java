@@ -1,12 +1,15 @@
 package com.retailsvc.gcp.storage;
 
+import static java.net.HttpURLConnection.HTTP_BAD_REQUEST;
 import static java.net.HttpURLConnection.HTTP_MULT_CHOICE;
 import static java.net.HttpURLConnection.HTTP_NOT_FOUND;
 import static java.net.HttpURLConnection.HTTP_PRECON_FAILED;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 import com.google.auth.Credentials;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -15,23 +18,30 @@ import java.net.http.HttpRequest.BodyPublishers;
 import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandler;
 import java.net.http.HttpResponse.BodyHandlers;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CodingErrorAction;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.StringJoiner;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.regex.Pattern;
+import java.util.zip.CRC32C;
 
 /** {@link GcsClient} over the GCS JSON API. */
 final class GcsClientImpl implements GcsClient {
@@ -43,32 +53,58 @@ final class GcsClientImpl implements GcsClient {
   private static final int ABSENT = 0;
 
   private static final String CRC32C = "crc32c=";
+  private static final int RESUME_INCOMPLETE = 308;
+
+  /** The slowest upload rate a chunk's deadline allows for, on top of the request timeout. */
+  private static final int MIN_UPLOAD_BYTES_PER_SECOND = 128 * 1024;
+
+  /** The most of a failed stream's body that goes in the error message. */
+  private static final int MAX_REASON_BYTES = 8 * 1024;
+
+  /** Control and format characters, line breaks and spaces, which a reason shows as one space. */
+  private static final Pattern UNPRINTABLE = Pattern.compile("[\\p{Cc}\\p{Cf}\\p{Z}]+");
+
+  /**
+   * @param downloads the client for {@link #open}, on HTTP/1.1
+   */
+  record HttpClients(HttpClient main, HttpClient downloads) {}
 
   private final HttpClient http;
+
+  /** For {@link #open}: one HTTP/1.1 connection per stream, so an unread stream stalls no other. */
+  private final HttpClient downloads;
+
   private final Credentials credentials;
   private final String endpoint;
   private final Duration timeout;
+  private final Duration chunkTimeout;
   private final boolean atomicMove;
   private final Semaphore uploads;
+  private final int chunkSize;
   private volatile boolean closed;
 
   /**
    * @param atomicMove whether the server supports the atomic {@code moveTo}; emulators don't
    * @param maxConcurrency the most uploads {@link #saveAll} runs at once, across calls
+   * @param chunkSize the bytes a streamed upload sends per request, a multiple of 256 KiB
    */
   GcsClientImpl(
-      HttpClient http,
+      HttpClients clients,
       Credentials credentials,
       String endpoint,
       Duration timeout,
       boolean atomicMove,
-      int maxConcurrency) {
-    this.http = http;
+      int maxConcurrency,
+      int chunkSize) {
+    this.http = clients.main();
+    this.downloads = clients.downloads();
     this.credentials = credentials;
     this.endpoint = endpoint;
     this.timeout = timeout;
+    this.chunkTimeout = timeout.plusSeconds(chunkSize / MIN_UPLOAD_BYTES_PER_SECOND);
     this.atomicMove = atomicMove;
     this.uploads = new Semaphore(maxConcurrency);
+    this.chunkSize = chunkSize;
   }
 
   @Override
@@ -78,6 +114,16 @@ final class GcsClientImpl implements GcsClient {
 
   @Override
   public void overwrite(String bucket, String name, byte[] content, String contentType) {
+    upload(bucket, name, content, contentType, false);
+  }
+
+  @Override
+  public void save(String bucket, String name, InputStream content, String contentType) {
+    upload(bucket, name, content, contentType, true);
+  }
+
+  @Override
+  public void overwrite(String bucket, String name, InputStream content, String contentType) {
     upload(bucket, name, content, contentType, false);
   }
 
@@ -137,15 +183,37 @@ final class GcsClientImpl implements GcsClient {
       return Optional.empty();
     }
     var content = ok(response).body();
+    verifyDownload(response, bucket, name, Checksum.crc32cBase64(content));
+    return Optional.of(content);
+  }
+
+  @Override
+  public Optional<InputStream> open(String bucket, String name) {
+    var uri = uri(STORAGE + ref(bucket, name), "alt", "media");
+    var request = request(uri).GET();
+    var deadline = System.nanoTime() + timeout.toNanos();
+    var response = send(downloads, request, BodyHandlers.ofInputStream(), timeout);
+    if (response.statusCode() == HTTP_NOT_FOUND) {
+      discard(response.body());
+      return Optional.empty();
+    }
+    if (response.statusCode() >= HTTP_MULT_CHOICE) {
+      throw failure(response, reason(response.body(), deadline));
+    }
+    var body = new IdleLimitedInputStream(response.body(), timeout, call(response.request()));
+    return Optional.of(
+        new VerifyingInputStream(body, actual -> verifyDownload(response, bucket, name, actual)));
+  }
+
+  private static void verifyDownload(
+      HttpResponse<?> response, String bucket, String name, String actual) {
     var stored = storedCrc32c(response);
-    var actual = Checksum.crc32cBase64(content);
     if (!actual.equals(stored)) {
       throw new ChecksumMismatchException(
           "crc32c mismatch for gs://%s/%s: stored %s, downloaded %s"
               .formatted(bucket, name, stored, actual),
           response.statusCode());
     }
-    return Optional.of(content);
   }
 
   @Override
@@ -210,7 +278,27 @@ final class GcsClientImpl implements GcsClient {
   @Override
   public void close() {
     closed = true;
-    http.close();
+    var clients = List.of(http, downloads);
+    clients.forEach(HttpClient::shutdown);
+    try {
+      if (!terminated(clients, System.nanoTime() + timeout.toNanos())) {
+        clients.forEach(HttpClient::shutdownNow);
+      }
+    } catch (InterruptedException _) {
+      clients.forEach(HttpClient::shutdownNow);
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  /** Waits for every client to finish its calls, all by one deadline in nanos. */
+  private static boolean terminated(List<HttpClient> clients, long deadline)
+      throws InterruptedException {
+    for (var client : clients) {
+      if (!client.awaitTermination(Duration.ofNanos(deadline - System.nanoTime()))) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private void upload(
@@ -232,20 +320,201 @@ final class GcsClientImpl implements GcsClient {
                 metadata,
                 Objects.requireNonNullElse(contentType, "application/octet-stream"));
     var tail = "\r\n--" + boundary + "--\r\n";
-    var uri =
-        uri(
-            "/upload" + STORAGE + "/b/" + encode(bucket) + "/o",
-            "uploadType",
-            "multipart",
-            IF_GENERATION_MATCH,
-            createOnly ? ABSENT : null);
     var request =
-        request(uri)
+        request(uploadUri(bucket, "multipart", createOnly))
             .header("Content-Type", "multipart/related; boundary=" + boundary)
             .POST(
                 BodyPublishers.ofByteArrays(
                     List.of(head.getBytes(UTF_8), content, tail.getBytes(UTF_8))));
     created(send(request, BodyHandlers.ofString()), bucket, name);
+  }
+
+  /**
+   * Uploads through a resumable session, one chunk at a time, and cancels the session on failure.
+   * GCS rejects a final chunk whose {@code x-goog-hash} doesn't match the whole file; a server that
+   * accepts it anyway, such as an emulator, gets the file deleted.
+   */
+  private void upload(
+      String bucket, String name, InputStream content, String contentType, boolean createOnly) {
+    var session = openSession(bucket, name, contentType, createOnly);
+    var crc32c = new CRC32C();
+    HttpResponse<String> response;
+    try {
+      response = putChunks(session, content, crc32c, bucket, name);
+    } catch (RuntimeException e) {
+      cancel(session);
+      throw e;
+    }
+    verifyUpload(response, Checksum.base64(crc32c), bucket, name);
+  }
+
+  private void verifyUpload(
+      HttpResponse<String> response, String sent, String bucket, String name) {
+    var stored = storedObject(response, bucket, name);
+    if (stored.crc32c() == null || sent.equals(stored.crc32c())) {
+      return;
+    }
+    var mismatch =
+        "crc32c mismatch for gs://%s/%s: sent %s, stored %s"
+            .formatted(bucket, name, sent, stored.crc32c());
+    try {
+      delete(uri(STORAGE + ref(bucket, name), IF_GENERATION_MATCH, stored.generation()));
+    } catch (GcsClientException e) {
+      var kept =
+          new ChecksumMismatchException(
+              mismatch + "; deleting the stored file failed: " + e.getMessage(),
+              response.statusCode(),
+              false);
+      kept.addSuppressed(e);
+      throw kept;
+    }
+    throw new ChecksumMismatchException(mismatch, response.statusCode());
+  }
+
+  /**
+   * The finalized file's metadata. An unreadable body leaves the file stored but unverified, so the
+   * error is not retryable; the body stays out of the message.
+   */
+  private static GcsJson.StoredObject storedObject(
+      HttpResponse<String> response, String bucket, String name) {
+    try {
+      return GcsJson.storedObject(response.body());
+    } catch (RuntimeException _) {
+      throw new GcsClientException(
+          "Unreadable upload response for gs://%s/%s; the file may be stored unverified"
+              .formatted(bucket, name),
+          response.statusCode(),
+          false,
+          null);
+    }
+  }
+
+  private HttpResponse<String> putChunks(
+      URI session, InputStream content, CRC32C crc32c, String bucket, String name) {
+    var buffer = new byte[chunkSize];
+    long offset = 0;
+    int length;
+    while ((length = read(content, buffer)) == chunkSize) {
+      crc32c.update(buffer);
+      putChunk(session, buffer, offset);
+      offset += length;
+    }
+    crc32c.update(buffer, 0, length);
+    var request =
+        chunkRequest(session, buffer, length, offset, offset + length)
+            .header("x-goog-hash", CRC32C + Checksum.base64(crc32c));
+    var response = send(request, BodyHandlers.ofString(), chunkTimeout);
+    if (response.statusCode() == HTTP_BAD_REQUEST && namesHashMismatch(response.body())) {
+      throw new ChecksumMismatchException(
+          "gs://%s/%s rejected: %s".formatted(bucket, name, response.body()), HTTP_BAD_REQUEST);
+    }
+    if (response.statusCode() == RESUME_INCOMPLETE) {
+      throw incomplete(response, "all %d bytes".formatted(offset + length));
+    }
+    return created(response, bucket, name);
+  }
+
+  private static boolean namesHashMismatch(String body) {
+    var lower = body.toLowerCase(Locale.ROOT);
+    return lower.contains("crc32c") || lower.contains("md5");
+  }
+
+  private void cancel(URI session) {
+    try {
+      send(request(session).DELETE(), BodyHandlers.discarding());
+    } catch (RuntimeException _) {
+      // Best effort, never masking the failure: an abandoned session expires on its own.
+    }
+  }
+
+  private URI openSession(String bucket, String name, String contentType, boolean createOnly) {
+    var request =
+        request(uploadUri(bucket, "resumable", createOnly))
+            .header("Content-Type", "application/json; charset=UTF-8")
+            .POST(BodyPublishers.ofString(GcsJson.uploadMetadata(name, contentType, null)));
+    var response = created(send(request, BodyHandlers.ofString()), bucket, name);
+    var location =
+        response
+            .headers()
+            .firstValue("Location")
+            .orElseThrow(() -> GcsClientException.noResponse("No upload session location", null));
+    return sessionUri(location, endpoint);
+  }
+
+  /**
+   * The location as an absolute URI with a host, on the endpoint's scheme: the bearer token goes
+   * with it, so an https endpoint never sends it in cleartext. The host may differ, as emulators
+   * answer with their own. The location holds the upload_id, so neither it nor a parse error goes
+   * in the message.
+   */
+  static URI sessionUri(String location, String endpoint) {
+    try {
+      var uri = URI.create(location);
+      var scheme = URI.create(endpoint).getScheme();
+      if (uri.isAbsolute() && scheme.equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null) {
+        return uri;
+      }
+    } catch (IllegalArgumentException _) {
+      // Reported below, like any other invalid location.
+    }
+    throw GcsClientException.noResponse("Invalid upload session location", null);
+  }
+
+  /** Sends a full chunk that doesn't end the upload, and checks GCS persisted all of it. */
+  private void putChunk(URI session, byte[] chunk, long offset) {
+    var response =
+        send(
+            chunkRequest(session, chunk, chunk.length, offset, null),
+            BodyHandlers.ofString(),
+            chunkTimeout);
+    if (response.statusCode() != RESUME_INCOMPLETE) {
+      ok(response);
+    }
+    var expected = "bytes=0-" + (offset + chunk.length - 1);
+    if (!persisted(response).equals(expected)) {
+      throw incomplete(response, expected);
+    }
+  }
+
+  private static String persisted(HttpResponse<?> response) {
+    return response.headers().firstValue("Range").orElse("none");
+  }
+
+  /** GCS stored less than it was sent: retrying with the whole file may help. */
+  private static GcsClientException incomplete(HttpResponse<?> response, String expected) {
+    return new GcsClientException(
+        "Upload session persisted %s, expected %s".formatted(persisted(response), expected),
+        response.statusCode(),
+        true,
+        null);
+  }
+
+  /**
+   * @param total the size of the whole file when this chunk ends the upload, otherwise {@code null}
+   */
+  private HttpRequest.Builder chunkRequest(
+      URI session, byte[] chunk, int length, long offset, Long total) {
+    var range = length == 0 ? "*" : offset + "-" + (offset + length - 1);
+    return request(session)
+        .header("Content-Range", "bytes %s/%s".formatted(range, total == null ? "*" : total))
+        .PUT(BodyPublishers.ofByteArray(chunk, 0, length));
+  }
+
+  private static int read(InputStream content, byte[] buffer) {
+    try {
+      return content.readNBytes(buffer, 0, buffer.length);
+    } catch (IOException e) {
+      throw GcsClientException.noResponse("Reading the content to upload failed", e);
+    }
+  }
+
+  private URI uploadUri(String bucket, String uploadType, boolean createOnly) {
+    return uri(
+        "/upload" + STORAGE + "/b/" + encode(bucket) + "/o",
+        "uploadType",
+        uploadType,
+        IF_GENERATION_MATCH,
+        createOnly ? ABSENT : null);
   }
 
   private static GcsClientException notFound(String bucket, String name) {
@@ -322,16 +591,26 @@ final class GcsClientImpl implements GcsClient {
    * the response body.
    */
   private <T> HttpResponse<T> send(HttpRequest.Builder request, BodyHandler<T> handler) {
+    return send(request, handler, timeout);
+  }
+
+  private <T> HttpResponse<T> send(
+      HttpRequest.Builder request, BodyHandler<T> handler, Duration deadline) {
+    return send(http, request, handler, deadline);
+  }
+
+  private <T> HttpResponse<T> send(
+      HttpClient client, HttpRequest.Builder request, BodyHandler<T> handler, Duration deadline) {
     var built = request.build();
-    var call = "%s %s".formatted(built.method(), built.uri());
-    var response = http.sendAsync(built, handler);
+    var call = call(built);
+    var response = client.sendAsync(built, handler);
     try {
-      return response.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+      return response.get(deadline.toMillis(), TimeUnit.MILLISECONDS);
     } catch (ExecutionException e) {
       throw GcsClientException.noResponse(call + " failed", e.getCause());
     } catch (TimeoutException e) {
       response.cancel(true);
-      throw GcsClientException.noResponse(call + " timed out after " + timeout, e);
+      throw GcsClientException.noResponse(call + " timed out after " + deadline, e);
     } catch (InterruptedException e) {
       response.cancel(true);
       Thread.currentThread().interrupt();
@@ -347,17 +626,89 @@ final class GcsClientImpl implements GcsClient {
     return ok(response);
   }
 
+  private static void discard(InputStream body) {
+    try {
+      body.close();
+    } catch (IOException _) {
+      // Nothing left to release.
+    }
+  }
+
+  /**
+   * The method and path of a request, without the query: a resumable session's {@code upload_id}
+   * grants access to the upload, so it stays out of messages and logs.
+   */
+  private static String call(HttpRequest request) {
+    return request.method() + " " + request.uri().getRawPath();
+  }
+
   private static <T> HttpResponse<T> ok(HttpResponse<T> response) {
     if (response.statusCode() >= HTTP_MULT_CHOICE) {
-      var body =
-          response.body() instanceof byte[] bytes
-              ? new String(bytes, UTF_8)
-              : String.valueOf(response.body());
-      throw GcsClientException.ofStatus(
-          response.statusCode(),
-          "%s %s returned %d: %s"
-              .formatted(response.request().method(), response.uri(), response.statusCode(), body));
+      throw failure(response, detail(response.body()));
     }
     return response;
+  }
+
+  /** The body of a failed response, for its message. */
+  private static String detail(Object body) {
+    return switch (body) {
+      case byte[] bytes -> ": " + new String(bytes, UTF_8);
+      case null, default -> ": " + body;
+    };
+  }
+
+  /**
+   * @param detail what the message tells after the status: the body, or nothing
+   */
+  private static GcsClientException failure(HttpResponse<?> response, String detail) {
+    return GcsClientException.ofStatus(
+        response.statusCode(),
+        "%s returned %d%s".formatted(call(response.request()), response.statusCode(), detail));
+  }
+
+  /**
+   * The start of a failed stream's body, for its message: at most {@value #MAX_REASON_BYTES} bytes
+   * that arrive by the deadline, as a stalled body must not hold the failure back. One timer closes
+   * the stream at the deadline, which ends a stalled read. Closes the stream. A cancelled timer
+   * stays queued on the JDK delayer, holding only the closed stream, until the deadline: at most
+   * the request timeout.
+   *
+   * @param deadline the call's deadline in {@link System#nanoTime} nanos
+   */
+  private static String reason(InputStream body, long deadline) {
+    var buffer = new byte[MAX_REASON_BYTES];
+    var length = 0;
+    var closer =
+        CompletableFuture.runAsync(
+            () -> discard(body),
+            CompletableFuture.delayedExecutor(deadline - System.nanoTime(), NANOSECONDS));
+    try (body) {
+      var n = 0;
+      while (n >= 0 && length < buffer.length) {
+        n = body.read(buffer, length, buffer.length - length);
+        length += Math.max(n, 0);
+      }
+    } catch (IOException _) {
+      // A broken or stalled body: report what arrived.
+    } finally {
+      closer.cancel(false);
+    }
+    var reason = printable(buffer, length);
+    return reason.isEmpty() ? "" : ": " + reason;
+  }
+
+  /**
+   * UTF-8 bytes as one printable line: a character cut off at the end is dropped, and runs of
+   * control and format characters, line breaks and spaces become one space, so the text can't forge
+   * log lines or hide text behind bidi overrides.
+   */
+  private static String printable(byte[] bytes, int length) {
+    var chars = CharBuffer.allocate(length);
+    UTF_8
+        .newDecoder()
+        .onMalformedInput(CodingErrorAction.REPLACE)
+        .onUnmappableCharacter(CodingErrorAction.REPLACE)
+        .decode(ByteBuffer.wrap(bytes, 0, length), chars, false);
+    return UNPRINTABLE.matcher(chars.flip()).replaceAll(" ").strip();
   }
 }
