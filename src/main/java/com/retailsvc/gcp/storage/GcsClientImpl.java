@@ -61,8 +61,8 @@ final class GcsClientImpl implements GcsClient {
   /** The most of a failed stream's body that goes in the error message. */
   private static final int MAX_REASON_BYTES = 8 * 1024;
 
-  /** Control characters, line breaks and spaces, which a reason shows as one space. */
-  private static final Pattern UNPRINTABLE = Pattern.compile("[\\p{Cc}\\p{Z}]+");
+  /** Control and format characters, line breaks and spaces, which a reason shows as one space. */
+  private static final Pattern UNPRINTABLE = Pattern.compile("[\\p{Cc}\\p{Cf}\\p{Z}]+");
 
   /**
    * @param downloads the client for {@link #open}, on HTTP/1.1
@@ -697,7 +697,8 @@ final class GcsClientImpl implements GcsClient {
 
   /**
    * UTF-8 bytes as one printable line: a character cut off at the end is dropped, and runs of
-   * control characters, line breaks and spaces become one space, so the text can't forge log lines.
+   * control and format characters, line breaks and spaces become one space, so the text can't forge
+   * log lines or hide text behind bidi overrides.
    */
   private static String printable(byte[] bytes, int length) {
     var chars = CharBuffer.allocate(length);
