@@ -94,8 +94,9 @@ public interface GcsClient extends AutoCloseable {
    * BufferedInputStream} to read it a byte at a time.
    *
    * @return the content, or empty if the file doesn't exist
-   * @throws GcsClientException if the server answers with an error status. The message carries the
-   *     start of the server's reason: at most 8 KiB of it that arrives within the request timeout
+   * @throws GcsClientException if the server answers with an error status, within the request
+   *     timeout. The message carries the start of the server's reason on one line: at most 8 KiB of
+   *     it that arrives in that time, with control characters and line breaks as spaces
    * @throws ChecksumMismatchException from the read that reaches the end, if the content doesn't
    *     match its stored crc32c
    */

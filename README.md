@@ -115,8 +115,9 @@ try (GcsClient client = new GcsClientFactory()
   server fails with a retryable `GcsClientException` and closes the stream; the stream as a whole
   has no deadline. Read the stream promptly and close it. Every read checks the idle limit, so wrap
   the stream in a `BufferedInputStream` to read it a byte at a time. When `open` fails with an
-  error status, the message carries at most 8 KiB of the server's reason, as much as arrives within
-  the request timeout. `open` uses an HTTP/1.1 client of its own, so a stream read slowly or not at
+  error status, it throws within the request timeout, and the message carries at most 8 KiB of the
+  server's reason that arrives in that time, on one line, with control characters and line breaks
+  as spaces. `open` uses an HTTP/1.1 client of its own, so a stream read slowly or not at
   all doesn't stall `load`, `save`, `saveAll` or other open streams. Each open stream holds its own
   TCP/TLS connection, and the JDK sets no per-host limit on them; a stream read to the end returns
   its connection to the pool, one closed early drops it. The second client costs one more selector
